@@ -18,6 +18,7 @@ import Vue from 'vue'
 import { MutationTree, ActionTree, GetterTree, Module } from 'vuex'
 import { ModulesState } from '..'
 import merge from 'lodash.merge'
+import { Drawing } from '@/components/chart/drawings/drawings'
 
 export interface PriceScaleSettings {
   scaleMargins?: PriceScaleMargins
@@ -89,6 +90,7 @@ export interface ChartPaneState {
   showTimeScale: boolean
   hiddenMarkets: { [indicatorId: string]: boolean }
   barSpacing: number
+  drawings?: Drawing[]
 }
 
 const getters = {} as GetterTree<ChartPaneState, ModulesState>
@@ -126,7 +128,8 @@ const state = {
   showRightScale: true,
   showTimeScale: true,
   hiddenMarkets: {},
-  barSpacing: null
+  barSpacing: null,
+  drawings: []
 } as ChartPaneState
 
 const actions = {
@@ -434,6 +437,40 @@ const actions = {
 } as ActionTree<ChartPaneState, ModulesState>
 
 const mutations = {
+  ADD_DRAWING(state, drawing: Drawing) {
+    if (!state.drawings) {
+      Vue.set(state, 'drawings', [])
+    }
+
+    state.drawings.push(drawing)
+  },
+  UPDATE_DRAWING(state, { id, points }: { id: string; points: any[] }) {
+    const drawing = state.drawings && state.drawings.find(d => d.id === id)
+
+    if (drawing) {
+      drawing.points = points
+    }
+  },
+  REMOVE_DRAWING(state, id: string) {
+    if (!state.drawings) {
+      return
+    }
+
+    const index = state.drawings.findIndex(d => d.id === id)
+
+    if (index !== -1) {
+      state.drawings.splice(index, 1)
+    }
+  },
+  CLEAR_DRAWINGS(state, market?: string) {
+    if (!state.drawings) {
+      return
+    }
+
+    state.drawings = market
+      ? state.drawings.filter(d => d.market !== market)
+      : []
+  },
   TOGGLE_ALERTS(state) {
     state.showAlerts = !state.showAlerts
   },

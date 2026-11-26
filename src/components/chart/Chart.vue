@@ -18,6 +18,19 @@
           <i class="icon-add-photo"></i>
           <span>Snapshot</span>
         </button>
+        <hr />
+        <button
+          v-for="(label, type) in drawingLabels"
+          :key="type"
+          type="button"
+          class="dropdown-item"
+          @click="setDrawingTool(type)"
+        >
+          <span>Draw: {{ label }}</span>
+        </button>
+        <button type="button" class="dropdown-item" @click="clearDrawings">
+          <span>Clear drawings</span>
+        </button>
       </template>
       <button
         v-for="(timeframeLabel, timeframe) of favoriteTimeframes"
@@ -56,6 +69,13 @@
     ></chart-layout>
 
     <div class="chart__container" ref="chartContainer"></div>
+
+    <chart-drawings
+      v-if="chartReady"
+      :pane-id="paneId"
+      :get-chart="getChart"
+      :tool.sync="drawingTool"
+    />
   </div>
 </template>
 
@@ -75,6 +95,11 @@ import PaneHeader from '@/components/panes/PaneHeader.vue'
 import ChartLayout from '@/components/chart/Layout.vue'
 import IndicatorsOverlay from '@/components/chart/IndicatorsOverlay.vue'
 import MarketsOverlay from '@/components/chart/MarketsOverlay.vue'
+import ChartDrawings from '@/components/chart/ChartDrawings.vue'
+import {
+  DrawingType,
+  DRAWING_LABELS
+} from '@/components/chart/drawings/drawings'
 import AlertsList from '@/components/alerts/AlertsList.vue'
 import Btn from '@/components/framework/Btn.vue'
 
@@ -87,6 +112,7 @@ import { Trade } from '@/types/types'
     PaneHeader,
     IndicatorsOverlay,
     MarketsOverlay,
+    ChartDrawings,
     AlertsList,
     Btn
   }
@@ -98,6 +124,10 @@ export default class ChartComponent extends Mixins(PaneMixin) {
     right: 0,
     time: 0
   }
+
+  chartReady = false
+  drawingTool: DrawingType | null = null
+  drawingLabels = DRAWING_LABELS
 
   private chart: Chart
 
@@ -150,6 +180,7 @@ export default class ChartComponent extends Mixins(PaneMixin) {
 
   mounted() {
     this.chart = new Chart(this.paneId, this.$refs.chartContainer)
+    this.chartReady = true
 
     this.bindAggregator()
 
@@ -222,6 +253,26 @@ export default class ChartComponent extends Mixins(PaneMixin) {
 
   restart() {
     this.chart.restart()
+  }
+
+  /**
+   * chart controller is passed as a function so vue never observes it
+   */
+  getChart() {
+    return this.chart
+  }
+
+  setDrawingTool(type: DrawingType) {
+    this.drawingTool = type
+  }
+
+  clearDrawings() {
+    if (!this.chart) {
+      return
+    }
+
+    this.drawingTool = null
+    this.$store.commit(this.paneId + '/CLEAR_DRAWINGS', this.chart.mainIndex)
   }
 
   takeScreenshot(event) {

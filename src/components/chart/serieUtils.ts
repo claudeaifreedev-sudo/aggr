@@ -735,6 +735,41 @@ export default {
       return state.output
     }
   },
+  /**
+   * weighted moving average : the most recent bar has the highest weight
+   * (same formula as the "wma" of other charting platforms)
+   * @param {Number} value
+   * @param {Number} length number of bars to average
+   * @returns {Number} wma
+   */
+  wma: {
+    args: [
+      {},
+      {
+        length: true
+      }
+    ],
+    state: {
+      count: 0,
+      sum: 0,
+      points: []
+    },
+    next: accumulatePointsAverage,
+    update(state, value) {
+      state.output = value
+
+      // points holds the previous bars (length - 1 max), add the current one
+      const values = state.points.concat(value)
+      const count = values.length
+      let weighted = 0
+
+      for (let i = 0; i < count; i++) {
+        weighted += values[i] * (i + 1)
+      }
+
+      return weighted / ((count * (count + 1)) / 2)
+    }
+  },
   last: {
     args: [
       {},

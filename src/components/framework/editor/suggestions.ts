@@ -74,6 +74,11 @@ interpolate(ratio, colorA, colorB)
     insertText: `ema(value, 14)`
   },
   {
+    label: 'wma',
+    detail: '[AGGR] weighted moving average',
+    insertText: `wma(value, 14)`
+  },
+  {
     label: 'last',
     detail: '[AGGR] equivalent of n[14] (but dynamic)',
     insertText: `last(value, options.offset)`

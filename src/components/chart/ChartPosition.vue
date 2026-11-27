@@ -2,6 +2,7 @@
   <div class="chart-position" :style="rootStyle">
     <!-- fixed bar : side / leverage / margin / TP / SL -->
     <div class="chart-position__bar" @mousedown.stop @dblclick.stop>
+      <div class="chart-position__barrow">
       <button
         type="button"
         class="chart-position__btn"
@@ -13,7 +14,24 @@
       </button>
 
       <template v-if="enabled">
+        <label
+          class="chart-position__field"
+          title="Tout à la souris : double-clic = menu Achat / Vente / TP / SL près du curseur"
+        >
+          <input type="checkbox" :checked="mouseMode" @change="onMouseModeChange" />
+          Souris
+        </label>
+
+        <label
+          class="chart-position__field"
+          title="Coché : un nouvel ordre s’AJOUTE aux positions existantes au lieu de remplacer la position active"
+        >
+          <input type="checkbox" v-model="addNew" />
+          Nouveau
+        </label>
+
         <button
+          v-if="!mouseMode"
           type="button"
           class="chart-position__btn -buy"
           :class="side === 'buy' && '-active'"
@@ -22,6 +40,7 @@
           Achat
         </button>
         <button
+          v-if="!mouseMode"
           type="button"
           class="chart-position__btn -sell"
           :class="side === 'sell' && '-active'"
@@ -42,13 +61,20 @@
           />
         </label>
 
-        <label class="chart-position__field" title="Marge engagée">
+        <label
+          class="chart-position__field"
+          title="Comme sur OKX : marge = argent engagé, taille = marge × levier"
+        >
+          <select :value="amountMode" @change="onAmountModeChange" @keydown.stop>
+            <option value="margin">Marge</option>
+            <option value="size">Taille</option>
+          </select>
           <input
             type="number"
             min="0"
             step="any"
             class="-wide"
-            :value="margin"
+            :value="amountValue"
             @change="onMarginChange"
             @keydown.stop
           />
@@ -60,7 +86,25 @@
 
         <span class="chart-position__tag">Isolée</span>
 
+        <label
+          v-if="mouseMode"
+          class="chart-position__field"
+          title="Distance par défaut du TP et du SL, en % de prix"
+        >
+          TP/SL
+          <input
+            type="number"
+            min="0.01"
+            step="0.1"
+            :value="defaultPct"
+            @change="onDefaultPctChange"
+            @keydown.stop
+          />
+          %
+        </label>
+
         <button
+          v-if="!mouseMode"
           type="button"
           class="chart-position__btn -tp"
           :class="armed === 'tp' && '-active'"
@@ -70,6 +114,7 @@
           TP
         </button>
         <button
+          v-if="!mouseMode"
           type="button"
           class="chart-position__btn -sl"
           :class="armed === 'sl' && '-active'"
@@ -78,17 +123,78 @@
         >
           SL
         </button>
+        <select
+          v-if="positions.length > 1"
+          :value="activeId"
+          title="Position active (reçoit TP / SL, remplacée par un nouvel ordre)"
+          @change="onActiveChange"
+          @keydown.stop
+        >
+          <option v-for="item in positions" :key="item.id" :value="item.id">
+            #{{ item.id }} {{ item.side === 'buy' ? 'Achat' : 'Vente' }}
+          </option>
+        </select>
         <button
           v-if="position"
           type="button"
           class="chart-position__btn"
-          title="Annuler la position (Échap)"
+          title="Supprimer la position active (Échap)"
           @click="clearPosition"
         >
           ✕
         </button>
+        <button
+          v-if="positions.length > 1"
+          type="button"
+          class="chart-position__btn"
+          title="Supprimer toutes les positions"
+          @click="clearAll"
+        >
+          Tout
+        </button>
         <span v-if="notice" class="chart-position__notice">{{ notice }}</span>
       </template>
+      </div>
+
+      <div v-if="enabled" class="chart-position__barrow">
+        <label class="chart-position__field" title="Solde simulé disponible">
+          Dispo
+          <input
+            type="number"
+            min="0"
+            step="any"
+            class="-wide"
+            :value="balance"
+            @change="onBalanceChange"
+            @keydown.stop
+          />
+          {{ currency }}
+        </label>
+        <button
+          v-for="pct in [20, 40, 60, 80, 100]"
+          :key="pct"
+          type="button"
+          class="chart-position__btn"
+          :class="Math.round(pctUsed) === pct && '-on'"
+          :title="pct + '% du disponible engagé en marge'"
+          @click="setPercent(pct)"
+        >
+          {{ pct }}%
+        </button>
+        <input
+          type="range"
+          class="chart-position__slider"
+          min="0"
+          max="100"
+          step="1"
+          :value="Math.min(100, Math.round(pctUsed))"
+          title="Part du disponible engagée en marge"
+          @input="onSliderInput"
+        />
+        <span class="chart-position__summary" :class="pctUsed > 100 && '-warn'">
+          {{ summary }}
+        </span>
+      </div>
     </div>
 
     <!-- plot area : lines + tooltip -->
@@ -104,6 +210,50 @@
           <span class="chart-position__label">{{ line.label }}</span>
         </div>
       </template>
+
+      <div
+        v-if="draft && enabled && !disabled"
+        class="chart-position__panel"
+        :style="panelStyle"
+        @mousedown.stop
+        @dblclick.stop
+        @mouseleave="draft.hover = null"
+      >
+        <div class="chart-position__row -title">
+          {{ fmtPrice(draft.price) }} {{ fmtPct(pctVsLast(draft.price, draft.last)) }}
+          vs prix actuel
+          <button
+            type="button"
+            class="chart-position__close"
+            title="Fermer (Échap)"
+            @click="closeDraft"
+          >
+            ✕
+          </button>
+        </div>
+        <div class="chart-position__choices">
+          <button
+            v-for="choice in choices"
+            :key="choice.id"
+            type="button"
+            class="chart-position__btn"
+            :class="[choice.cls, panelView === choice.id && '-active']"
+            :disabled="choice.disabled"
+            @mouseenter="draft.hover = choice.id"
+            @click="applyChoice(choice.id)"
+          >
+            {{ choice.label }}
+          </button>
+        </div>
+        <div
+          v-for="(row, index) in panelRows"
+          :key="index"
+          class="chart-position__row"
+          :class="row.cls"
+        >
+          {{ row.text }}
+        </div>
+      </div>
 
       <div v-if="tooltip" class="chart-position__tooltip" :style="tooltipStyle">
         <div
@@ -127,6 +277,7 @@ import { formatMarketPrice } from '@/services/productsService'
 import {
   PositionSetup,
   PositionSide,
+  DANGER_RATIO,
   evaluate,
   liquidationPct,
   liquidationPrice,
@@ -157,7 +308,9 @@ const COLORS = {
   entry: '#4aa3ff',
   liquidation: '#ff9800',
   takeProfit: '#00c853',
-  stopLoss: '#ff1744'
+  stopLoss: '#ff1744',
+  draft: '#9e9e9e',
+  danger: '#ffcc80'
 }
 
 interface Frame {
@@ -168,6 +321,10 @@ interface Frame {
 }
 
 interface Position {
+  id: number
+  /** targets placed automatically follow the entry, targets placed by hand never move */
+  tpAuto: boolean
+  slAuto: boolean
   market: string
   side: PositionSide
   leverage: number
@@ -184,6 +341,17 @@ interface Cursor {
   y: number
   price: number
   last: number
+}
+
+type Choice = PositionSide | 'tp' | 'sl'
+
+interface Draft {
+  price: number
+  last: number
+  x: number
+  y: number
+  suggested: Choice
+  hover: Choice | null
 }
 
 interface RenderedLine {
@@ -214,8 +382,22 @@ export default class ChartPosition extends Vue {
   leverage = 10
   margin = 100
   currency = 'USDT'
+  /** simulated available balance (in the margin currency) */
+  balance = 1000
+  /** "everything with the mouse" mode : double click opens a menu next to the cursor */
+  mouseMode = false
+  /** the amount input is the margin or the size (margin x leverage), like on OKX */
+  amountMode: 'margin' | 'size' = 'margin'
+  /** default TP / SL distance (% of price) in mouse mode */
+  defaultPct = 1
 
-  position: Position | null = null
+  draft: Draft | null = null
+  positions: Position[] = []
+  /** position that receives TP / SL and is replaced by a new entry */
+  activeId = 0
+  /** checked : a new entry ADDS a position instead of replacing the active one */
+  addNew = false
+  private seq = 0
   armed: 'tp' | 'sl' | null = null
   notice = ''
 
@@ -252,6 +434,7 @@ export default class ChartPosition extends Vue {
   @Watch('disabled')
   onDisabledChanged() {
     this.armed = null
+    this.draft = null
     this.cursor = { ...this.cursor, inside: false }
   }
 
@@ -272,6 +455,10 @@ export default class ChartPosition extends Vue {
       this.leverage = sanitizeLeverage(saved.leverage, 10)
       this.margin = sanitizeMargin(saved.margin, 100)
       this.currency = saved.currency === 'USDC' ? 'USDC' : 'USDT'
+      this.balance = sanitizeMargin(saved.balance, 1000)
+      this.mouseMode = saved.mouseMode === true
+      this.amountMode = saved.amountMode === 'size' ? 'size' : 'margin'
+      this.defaultPct = sanitizeMargin(saved.defaultPct, 1)
     } catch (error) {
       // storage unavailable : defaults
     }
@@ -286,7 +473,11 @@ export default class ChartPosition extends Vue {
           side: this.side,
           leverage: this.leverage,
           margin: this.margin,
-          currency: this.currency
+          currency: this.currency,
+          balance: this.balance,
+          mouseMode: this.mouseMode,
+          amountMode: this.amountMode,
+          defaultPct: this.defaultPct
         })
       )
     } catch (error) {
@@ -297,6 +488,7 @@ export default class ChartPosition extends Vue {
   toggleEnabled() {
     this.enabled = !this.enabled
     this.armed = null
+    this.draft = null
     this.saveSettings()
   }
 
@@ -311,9 +503,94 @@ export default class ChartPosition extends Vue {
     this.saveSettings()
   }
 
+  get amountValue(): number {
+    const value = this.amountMode === 'size' ? this.margin * this.leverage : this.margin
+
+    return Math.round(value * 1e6) / 1e6
+  }
+
   onMarginChange(event: Event) {
-    this.margin = sanitizeMargin((event.target as HTMLInputElement).value, this.margin)
-    ;(event.target as HTMLInputElement).value = String(this.margin)
+    const input = event.target as HTMLInputElement
+    const value = sanitizeMargin(input.value, this.amountValue)
+
+    this.margin = this.amountMode === 'size' ? value / sanitizeLeverage(this.leverage, 10) : value
+    input.value = String(this.amountValue)
+    this.saveSettings()
+  }
+
+  onBalanceChange(event: Event) {
+    const input = event.target as HTMLInputElement
+
+    this.balance = sanitizeMargin(input.value, this.balance)
+    input.value = String(this.balance)
+    this.saveSettings()
+  }
+
+  /** margin = pct % of the available balance (size = margin x leverage) */
+  setPercent(pct: number) {
+    this.margin = Math.max(1e-8, (this.balance * pct) / 100)
+    this.saveSettings()
+  }
+
+  onSliderInput(event: Event) {
+    this.setPercent(+(event.target as HTMLInputElement).value)
+  }
+
+  get pctUsed(): number {
+    return this.balance > 0 ? (this.margin / this.balance) * 100 : 0
+  }
+
+  /** base asset of the chart's market (BTC, HYPE, BTW ...) */
+  get baseSymbol(): string {
+    const chart = this.getChart()
+    const pair = String((chart && chart.mainIndex) || '').replace(/^[^:]*:/, '')
+    const parts = pair.split(/[-_/]/)
+
+    if (parts.length > 1 && parts[0]) {
+      return parts[0].toUpperCase()
+    }
+
+    return pair.replace(/(USDT|USDC|BUSD|USD|PERP|EUR)+$/i, '').toUpperCase()
+  }
+
+  get summary(): string {
+    const lev = sanitizeLeverage(this.leverage, 10)
+    const size = this.margin * lev
+    const last = this.cursor.last
+    let text = `Marge ${this.fmtNumber(this.margin)} · Taille ${this.fmtNumber(size)} ${
+      this.currency
+    }`
+
+    if (last > 0) {
+      text += ` ≈ ${this.fmtQty(size / last)} ${this.baseSymbol}`
+    }
+
+    if (this.pctUsed > 100.0001) {
+      text += ' · > dispo'
+    }
+
+    return text
+  }
+
+  fmtQty(value: number): string {
+    return value.toLocaleString('fr-FR', { maximumSignificantDigits: 4 })
+  }
+
+  onAmountModeChange(event: Event) {
+    this.amountMode = (event.target as HTMLSelectElement).value === 'size' ? 'size' : 'margin'
+    this.saveSettings()
+  }
+
+  onMouseModeChange(event: Event) {
+    this.mouseMode = (event.target as HTMLInputElement).checked
+    this.armed = null
+    this.draft = null
+    this.saveSettings()
+  }
+
+  onDefaultPctChange(event: Event) {
+    this.defaultPct = sanitizeMargin((event.target as HTMLInputElement).value, this.defaultPct)
+    ;(event.target as HTMLInputElement).value = String(this.defaultPct)
     this.saveSettings()
   }
 
@@ -354,13 +631,125 @@ export default class ChartPosition extends Vue {
     }
   }
 
+  get position(): Position | null {
+    return this.positions.find(item => item.id === this.activeId) || null
+  }
+
+  get panelStyle() {
+    const draft = this.draft
+    const flipX = draft.x > this.plot.width - 300
+    const flipY = draft.y > this.plot.height - 240
+
+    return {
+      left: (flipX ? draft.x - 284 : draft.x + 14) + 'px',
+      top: (flipY ? draft.y - 214 : draft.y + 14) + 'px'
+    }
+  }
+
+  get choices() {
+    const hasPosition = !!this.position
+
+    return [
+      { id: 'buy', label: 'Achat', cls: '-buy', disabled: false },
+      { id: 'sell', label: 'Vente', cls: '-sell', disabled: false },
+      { id: 'tp', label: 'TP', cls: '-tp', disabled: !hasPosition },
+      { id: 'sl', label: 'SL', cls: '-sl', disabled: !hasPosition }
+    ]
+  }
+
+  /** choice whose details are shown : hovered one, else the suggested one */
+  get panelView(): Choice {
+    return this.draft ? this.draft.hover || this.draft.suggested : 'buy'
+  }
+
+  get panelRows(): TooltipRow[] {
+    const draft = this.draft
+
+    if (!draft) {
+      return []
+    }
+
+    const view = this.panelView
+    const rows: TooltipRow[] = []
+
+    if (view === 'tp' || view === 'sl') {
+      const position = this.position
+
+      if (!position) {
+        return rows
+      }
+
+      const result = evaluate(this.setupOf(position), draft.price)
+
+      rows.push({
+        text: `${view.toUpperCase()} ici : ${this.fmtMoney(result.pnl)} ${
+          position.currency
+        } (${this.fmtPct(result.roe)} de la marge)`,
+        cls: result.pnl >= 0 ? '-up' : '-down'
+      })
+      rows.push({ text: 'Clic : placer ici', cls: '-hint' })
+
+      return rows
+    }
+
+    const setup: PositionSetup = {
+      side: view,
+      leverage: sanitizeLeverage(this.leverage, 10),
+      margin: sanitizeMargin(this.margin, 100),
+      entry: draft.price
+    }
+    const { tp, sl } = this.defaultTargets(setup)
+    const tpResult = evaluate(setup, tp)
+    const slResult = evaluate(setup, sl)
+
+    rows.push({
+      text: `${this.sideLabel(view)} ×${setup.leverage} · marge ${this.fmtNumber(
+        setup.margin
+      )} · taille ${this.fmtNumber(setup.margin * setup.leverage)} ${
+        this.currency
+      } ≈ ${this.fmtQty((setup.margin * setup.leverage) / setup.entry)} ${this.baseSymbol}`
+    })
+    rows.push({
+      text: `TP ${this.fmtPrice(tp)} : ${this.fmtMoney(tpResult.pnl)} ${
+        this.currency
+      } (${this.fmtPct(tpResult.roe)})`,
+      cls: '-up'
+    })
+    rows.push({
+      text: `SL ${this.fmtPrice(sl)} : ${this.fmtMoney(slResult.pnl)} ${
+        this.currency
+      } (${this.fmtPct(slResult.roe)})`,
+      cls: '-down'
+    })
+    rows.push({
+      text: `Liquidation ${this.fmtPrice(liquidationPrice(setup))} (${this.fmtPct(
+        liquidationPct(setup)
+      )})`,
+      cls: '-warn'
+    })
+    rows.push({
+      text: this.position
+        ? 'Clic : remplace la position actuelle'
+        : 'Clic : valider cet ordre',
+      cls: '-hint'
+    })
+
+    return rows
+  }
+
   /**
    * Lines of text shown next to the mouse
    */
   get tooltip(): TooltipRow[] | null {
     const cursor = this.cursor
 
-    if (!this.enabled || this.disabled || !cursor.inside || !cursor.price) {
+    if (
+      !this.enabled ||
+      this.disabled ||
+      this.draft ||
+      !cursor.inside ||
+      !cursor.price
+    ) {
       return null
     }
 
@@ -384,7 +773,9 @@ export default class ChartPosition extends Vue {
         )} ${this.currency}`
       })
       rows.push({
-        text: `Taille ${this.fmtNumber(setup.margin * setup.leverage)} ${this.currency}`
+        text: `Taille ${this.fmtNumber(setup.margin * setup.leverage)} ${
+          this.currency
+        } ≈ ${this.fmtQty((setup.margin * setup.leverage) / price)} ${this.baseSymbol}`
       })
       rows.push({
         text: `Liquidation si entrée ici : ${this.fmtPrice(
@@ -392,7 +783,12 @@ export default class ChartPosition extends Vue {
         )} (${this.fmtPct(liquidationPct(setup))})`,
         cls: '-warn'
       })
-      rows.push({ text: 'Double-clic : placer l’ordre ici', cls: '-hint' })
+      rows.push({
+        text: this.mouseMode
+          ? 'Double-clic : ouvrir le menu ici'
+          : 'Double-clic : placer l’ordre ici',
+        cls: '-hint'
+      })
 
       return rows
     }
@@ -430,6 +826,15 @@ export default class ChartPosition extends Vue {
       cls: '-warn'
     })
 
+    if (result.danger && !result.liquidated) {
+      rows.push({
+        text: `⚠ DANGER de liquidation : ${Math.round(
+          result.dangerRatio * 100
+        )}% du chemin parcouru`,
+        cls: '-down'
+      })
+    }
+
     if (result.liquidated) {
       rows.push({
         text: `LIQUIDÉ : marge perdue (−${this.fmtNumber(position.margin)} ${position.currency})`,
@@ -443,7 +848,12 @@ export default class ChartPosition extends Vue {
       })
     }
 
-    rows.push({ text: 'Double-clic : déplacer l’entrée ici', cls: '-hint' })
+    rows.push({
+      text: this.mouseMode
+        ? 'Double-clic : menu (TP / SL / nouvel ordre)'
+        : 'Double-clic : déplacer l’entrée ici',
+      cls: '-hint'
+    })
 
     return rows
   }
@@ -511,12 +921,16 @@ export default class ChartPosition extends Vue {
    * Entry : validated by a double click, replaces the previous one
    * (the bar settings are copied : changing them later doesn't alter it)
    */
-  placeEntry(price: number) {
+  placeEntry(price: number, side: PositionSide = this.side, withTargets = false) {
     const chart = this.getChart()
-
-    this.position = {
+    // replaced position (none when "Nouveau" is checked)
+    const previous = this.addNew ? null : this.position
+    const position: Position = {
+      id: previous ? previous.id : ++this.seq,
+      tpAuto: false,
+      slAuto: false,
       market: chart.mainIndex,
-      side: this.side,
+      side,
       leverage: sanitizeLeverage(this.leverage, 10),
       margin: sanitizeMargin(this.margin, 100),
       currency: this.currency,
@@ -524,7 +938,107 @@ export default class ChartPosition extends Vue {
       tp: null,
       sl: null
     }
+
+    // a TP / SL placed by hand never moves with the entry
+    if (previous) {
+      if (previous.tp && !previous.tpAuto) {
+        position.tp = previous.tp
+      }
+
+      if (previous.sl && !previous.slAuto) {
+        position.sl = previous.sl
+      }
+    }
+
+    if (withTargets) {
+      const targets = this.defaultTargets(this.setupOf(position))
+
+      if (position.tp === null) {
+        position.tp = this.roundPrice(targets.tp)
+        position.tpAuto = true
+      }
+
+      if (position.sl === null) {
+        position.sl = this.roundPrice(targets.sl)
+        position.slAuto = true
+      }
+    }
+
+    this.positions = previous
+      ? this.positions.map(item => (item.id === previous.id ? position : item))
+      : this.positions.concat(position)
+    this.activeId = position.id
     this.armed = null
+  }
+
+  /** default TP (in favour) and SL (against), defaultPct % of price away from the entry */
+  defaultTargets(setup: PositionSetup) {
+    const dir = setup.side === 'buy' ? 1 : -1
+    const move = this.defaultPct / 100
+
+    return {
+      tp: setup.entry * (1 + dir * move),
+      sl: Math.max(setup.entry * (1 - dir * move), setup.entry * 1e-9)
+    }
+  }
+
+  pctVsLast(price: number, last: number): number {
+    return percentFrom(price, last)
+  }
+
+  // ---- mouse mode : menu next to the cursor
+
+  suggestChoice(cursor: Cursor): Choice {
+    const position = this.position
+
+    if (!position) {
+      // above the current price : sell, below : buy
+      return cursor.last
+        ? cursor.price > cursor.last
+          ? 'sell'
+          : 'buy'
+        : cursor.y < this.plot.height / 2
+        ? 'sell'
+        : 'buy'
+    }
+
+    const dir = position.side === 'buy' ? 1 : -1
+
+    // on the profitable side of the entry : TP, otherwise SL
+    return (cursor.price - position.entry) * dir > 0 ? 'tp' : 'sl'
+  }
+
+  openDraft(cursor: Cursor) {
+    this.draft = {
+      price: this.roundPrice(cursor.price),
+      last: cursor.last,
+      x: cursor.x,
+      y: cursor.y,
+      suggested: this.suggestChoice(cursor),
+      hover: null
+    }
+  }
+
+  closeDraft() {
+    this.draft = null
+  }
+
+  applyChoice(choice: Choice) {
+    const draft = this.draft
+
+    if (!draft) {
+      return
+    }
+
+    if (choice === 'tp' || choice === 'sl') {
+      this.placeTarget(choice, draft.price)
+    } else {
+      this.placeEntry(draft.price, choice, true)
+      this.side = choice
+      this.saveSettings()
+    }
+
+    this.draft = null
   }
 
   placeTarget(kind: 'tp' | 'sl', price: number) {
@@ -532,7 +1046,17 @@ export default class ChartPosition extends Vue {
       return
     }
 
-    this.position = { ...this.position, [kind]: this.roundPrice(price) }
+    const id = this.activeId
+
+    this.positions = this.positions.map(item =>
+      item.id === id
+        ? {
+            ...item,
+            [kind]: this.roundPrice(price),
+            [kind === 'tp' ? 'tpAuto' : 'slAuto']: false
+          }
+        : item
+    )
     this.armed = null
   }
 
@@ -542,9 +1066,27 @@ export default class ChartPosition extends Vue {
     return isFinite(rounded) && rounded > 0 ? rounded : price
   }
 
+  /** removes the active position */
   clearPosition() {
-    this.position = null
+    const id = this.activeId
+
+    this.positions = this.positions.filter(item => item.id !== id)
+    this.activeId = this.positions.length
+      ? this.positions[this.positions.length - 1].id
+      : 0
     this.armed = null
+    this.draft = null
+  }
+
+  clearAll() {
+    this.positions = []
+    this.activeId = 0
+    this.armed = null
+    this.draft = null
+  }
+
+  onActiveChange(event: Event) {
+    this.activeId = +(event.target as HTMLSelectElement).value || this.activeId
   }
 
   arm(kind: 'tp' | 'sl') {
@@ -608,75 +1150,110 @@ export default class ChartPosition extends Vue {
     }
 
     // the simulated position belongs to one market
-    if (this.position && this.position.market !== chart.mainIndex) {
-      this.clearPosition()
+    if (
+      this.positions.length &&
+      this.positions.some(item => item.market !== chart.mainIndex)
+    ) {
+      this.clearAll()
     }
 
     const lines: RenderedLine[] = []
-    const position = this.position
+    const add = (
+      key: string,
+      price: number,
+      color: string,
+      dashed: boolean,
+      label: string
+    ) => {
+      const y = api.priceToCoordinate(price) as number | null
 
-    if (position && this.enabled) {
-      const setup = this.setupOf(position)
-      const add = (
-        key: string,
-        price: number,
-        color: string,
-        dashed: boolean,
-        label: string
-      ) => {
-        const y = api.priceToCoordinate(price) as number | null
+      if (y !== null && typeof y !== 'undefined') {
+        lines.push({ key, y, color, dashed, label })
+      }
+    }
 
-        if (y !== null && typeof y !== 'undefined') {
-          lines.push({ key, y, color, dashed, label })
+    if (this.enabled) {
+      const several = this.positions.length > 1
+
+      for (const position of this.positions) {
+        const setup = this.setupOf(position)
+        const key = String(position.id)
+        const tag = several ? `#${position.id} ` : ''
+
+        add(
+          key + ':entry',
+          position.entry,
+          COLORS.entry,
+          false,
+          `${tag}${this.sideLabel(position.side)} ×${position.leverage} · ${this.fmtPrice(
+            position.entry
+          )} · ${this.fmtNumber(position.margin)} ${position.currency} · ${this.fmtQty(
+            (position.margin * position.leverage) / position.entry
+          )} ${this.baseSymbol}`
+        )
+
+        const liquidation = liquidationPrice(setup)
+        const dangerPrice =
+          position.entry - DANGER_RATIO * (position.entry - liquidation)
+
+        add(
+          key + ':danger',
+          dangerPrice,
+          COLORS.danger,
+          true,
+          `${tag}DANGER ${this.fmtPrice(dangerPrice)}`
+        )
+        add(
+          key + ':liquidation',
+          liquidation,
+          COLORS.liquidation,
+          true,
+          `${tag}LIQ ${this.fmtPrice(liquidation)} (${this.fmtPct(
+            liquidationPct(setup)
+          )})`
+        )
+
+        if (position.tp) {
+          const result = evaluate(setup, position.tp)
+
+          add(
+            key + ':tp',
+            position.tp,
+            COLORS.takeProfit,
+            false,
+            `${tag}TP ${this.fmtPrice(position.tp)} · ${this.fmtMoney(result.pnl)} ${
+              position.currency
+            } (${this.fmtPct(result.roe)})`
+          )
+        }
+
+        if (position.sl) {
+          const result = evaluate(setup, position.sl)
+
+          add(
+            key + ':sl',
+            position.sl,
+            COLORS.stopLoss,
+            false,
+            `${tag}SL ${this.fmtPrice(position.sl)} · ${this.fmtMoney(result.pnl)} ${
+              position.currency
+            } (${this.fmtPct(result.roe)})`
+          )
         }
       }
+    }
 
-      add(
-        'entry',
-        position.entry,
-        COLORS.entry,
-        false,
-        `${this.sideLabel(position.side)} ×${position.leverage} · ${this.fmtPrice(
-          position.entry
-        )} · ${this.fmtNumber(position.margin)} ${position.currency}`
-      )
+    if (this.draft && this.enabled) {
+      const y = api.priceToCoordinate(this.draft.price) as number | null
 
-      const liquidation = liquidationPrice(setup)
-
-      add(
-        'liquidation',
-        liquidation,
-        COLORS.liquidation,
-        true,
-        `LIQ ${this.fmtPrice(liquidation)} (${this.fmtPct(liquidationPct(setup))})`
-      )
-
-      if (position.tp) {
-        const result = evaluate(setup, position.tp)
-
-        add(
-          'tp',
-          position.tp,
-          COLORS.takeProfit,
-          false,
-          `TP ${this.fmtPrice(position.tp)} · ${this.fmtMoney(result.pnl)} ${
-            position.currency
-          } (${this.fmtPct(result.roe)})`
-        )
-      }
-
-      if (position.sl) {
-        const result = evaluate(setup, position.sl)
-
-        add(
-          'sl',
-          position.sl,
-          COLORS.stopLoss,
-          false,
-          `SL ${this.fmtPrice(position.sl)} · ${this.fmtMoney(result.pnl)} ${
-            position.currency
-          } (${this.fmtPct(result.roe)})`
-        )
+      if (y !== null && typeof y !== 'undefined') {
+        lines.push({
+          key: 'draft',
+          y,
+          color: COLORS.draft,
+          dashed: true,
+          label: this.fmtPrice(this.draft.price)
+        })
       }
     }
 
@@ -787,7 +1364,9 @@ export default class ChartPosition extends Vue {
       window.getSelection().removeAllRanges()
     }
 
-    if (this.armed) {
+    if (this.mouseMode) {
+      this.openDraft(cursor)
+    } else if (this.armed) {
       this.placeTarget(this.armed, cursor.price)
     } else {
       this.placeEntry(cursor.price)
@@ -795,6 +1374,11 @@ export default class ChartPosition extends Vue {
   }
 
   onKeyDown(event: KeyboardEvent) {
+    if (this.draft && event.key === 'Escape') {
+      this.draft = null
+      return
+    }
+
     if (
       !this.enabled ||
       this.disabled ||
@@ -847,8 +1431,9 @@ export default class ChartPosition extends Vue {
     left: 50%;
     transform: translateX(-50%);
     display: flex;
+    flex-direction: column;
     align-items: center;
-    gap: 4px;
+    gap: 3px;
     padding: 3px 6px;
     border-radius: 4px;
     background: rgba(17, 20, 30, 0.88);
@@ -856,6 +1441,24 @@ export default class ChartPosition extends Vue {
     white-space: nowrap;
     pointer-events: auto;
     z-index: 3;
+  }
+
+  &__barrow {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  &__slider {
+    width: 110px;
+  }
+
+  &__summary {
+    opacity: 0.85;
+
+    &.-warn {
+      color: #ffb300;
+    }
   }
 
   &__btn {
@@ -866,6 +1469,11 @@ export default class ChartPosition extends Vue {
     color: inherit;
     font: inherit;
     cursor: pointer;
+
+    &:disabled {
+      opacity: 0.35;
+      cursor: default;
+    }
 
     &.-on {
       border-color: #4aa3ff;
@@ -966,6 +1574,33 @@ export default class ChartPosition extends Vue {
     color: currentColor;
     font-weight: 600;
     white-space: nowrap;
+  }
+
+  &__panel {
+    position: absolute;
+    width: 270px;
+    padding: 6px 8px;
+    border-radius: 4px;
+    background: rgba(17, 20, 30, 0.95);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    color: #d8dce6;
+    line-height: 1.45;
+    pointer-events: auto;
+    z-index: 4;
+  }
+
+  &__choices {
+    display: flex;
+    gap: 4px;
+    margin: 4px 0;
+  }
+
+  &__close {
+    float: right;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
   }
 
   &__tooltip {

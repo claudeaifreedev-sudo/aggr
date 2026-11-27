@@ -850,7 +850,7 @@ export default class ChartDrawings extends Vue {
 
   &__hint {
     position: absolute;
-    top: 44px;
+    top: 76px;
     left: 50%;
     transform: translateX(-50%);
     padding: 4px 12px;

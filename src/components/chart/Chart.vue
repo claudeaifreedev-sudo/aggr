@@ -70,6 +70,12 @@
 
     <div class="chart__container" ref="chartContainer"></div>
 
+    <chart-sr-channels
+      v-if="chartReady"
+      :pane-id="paneId"
+      :get-chart="getChart"
+    />
+
     <chart-drawings
       v-if="chartReady"
       :pane-id="paneId"
@@ -103,6 +109,7 @@ import ChartLayout from '@/components/chart/Layout.vue'
 import IndicatorsOverlay from '@/components/chart/IndicatorsOverlay.vue'
 import MarketsOverlay from '@/components/chart/MarketsOverlay.vue'
 import ChartDrawings from '@/components/chart/ChartDrawings.vue'
+import ChartSrChannels from '@/components/chart/ChartSrChannels.vue'
 import ChartPosition from '@/components/chart/ChartPosition.vue'
 import {
   DrawingType,
@@ -121,6 +128,7 @@ import { Trade } from '@/types/types'
     IndicatorsOverlay,
     MarketsOverlay,
     ChartDrawings,
+    ChartSrChannels,
     ChartPosition,
     AlertsList,
     Btn

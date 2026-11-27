@@ -1,14 +1,28 @@
 /**
  * Position simulator maths (isolated margin, no real order is ever sent).
  *
- * Simple model used for now :
+ * Rough OKX-like model (isolated, one-way) :
  * - size (notional) = margin x leverage
- * - the position is liquidated when the loss reaches the whole margin,
- *   so liquidation = entry x (1 -/+ 1 / leverage)
- * - fees, funding and maintenance margin are ignored
+ * - liquidation happens when the remaining margin only covers the maintenance
+ *   margin + the closing fee, so it comes a bit BEFORE the "whole margin lost"
+ *   price :
+ *     long  : entry x (1 - 1/leverage) / (1 - m)
+ *     short : entry x (1 + 1/leverage) / (1 + m)
+ *   with m = maintenance margin rate + taker fee (see DEFAULT_MAINTENANCE)
+ * - funding, tiered margin rates (big sizes) and mark price are ignored
  */
 
 export type PositionSide = 'buy' | 'sell'
+
+/**
+ * Maintenance margin rate (0.5%) + closing taker fee (0.05%).
+ * That is roughly OKX's first tier for BTC / ETH : on other symbols the real
+ * rate can be higher, change it here (or per setup with `maintenance`)
+ */
+export const DEFAULT_MAINTENANCE = 0.0055
+
+/** share of the entry -> liquidation distance after which we warn */
+export const DANGER_RATIO = 0.7
 
 export interface PositionSetup {
   side: PositionSide
@@ -16,6 +30,8 @@ export interface PositionSetup {
   /** money engaged (in USDT / USDC, no conversion) */
   margin: number
   entry: number
+  /** maintenance rate + fee (fraction, 0.0055 = 0.55%) */
+  maintenance?: number
 }
 
 export interface PositionEvaluation {
@@ -31,6 +47,10 @@ export interface PositionEvaluation {
   roe: number
   /** true when the price reached the liquidation price */
   liquidated: boolean
+  /** 0 = at entry (or in profit), 1 = at liquidation price */
+  dangerRatio: number
+  /** true when the price is in the danger zone (>= DANGER_RATIO of the way to liquidation) */
+  danger: boolean
   /** margin to add so the position still survives at this price (0 when it is not needed) */
   extraMargin: number
   /** leverage once extraMargin is added */
@@ -41,14 +61,27 @@ export function direction(side: PositionSide): 1 | -1 {
   return side === 'buy' ? 1 : -1
 }
 
+function rate(setup: PositionSetup): number {
+  const value = setup.maintenance
+
+  return typeof value === 'number' && value >= 0 && value < 0.5
+    ? value
+    : DEFAULT_MAINTENANCE
+}
+
 /**
- * Price where the whole margin is lost
+ * Liquidation price (optionally with some extra margin added)
  */
 export function liquidationPrice(setup: PositionSetup, extraMargin = 0): number {
   const size = setup.margin * setup.leverage
   const margin = setup.margin + extraMargin
+  const m = rate(setup)
 
-  return Math.max(0, setup.entry * (1 - (direction(setup.side) * margin) / size))
+  if (setup.side === 'buy') {
+    return Math.max(0, (setup.entry * (1 - margin / size)) / (1 - m))
+  }
+
+  return (setup.entry * (1 + margin / size)) / (1 + m)
 }
 
 /**
@@ -58,17 +91,40 @@ export function liquidationPct(setup: PositionSetup): number {
   return (liquidationPrice(setup) / setup.entry - 1) * 100
 }
 
+/**
+ * Total margin needed so that the liquidation price is exactly `price`
+ */
+export function marginForLiquidationAt(
+  setup: PositionSetup,
+  price: number
+): number {
+  const size = setup.margin * setup.leverage
+  const m = rate(setup)
+
+  if (setup.side === 'buy') {
+    return size * (1 - (price * (1 - m)) / setup.entry)
+  }
+
+  return size * ((price * (1 + m)) / setup.entry - 1)
+}
+
 export function evaluate(
   setup: PositionSetup,
   price: number
 ): PositionEvaluation {
   const size = setup.margin * setup.leverage
+  const dir = direction(setup.side)
   const move = price / setup.entry - 1
-  const rawPnl = size * direction(setup.side) * move
-  // tolerance : at the exact liquidation price floating point maths gives -99.99999999999997 instead of -100
-  const liquidated = rawPnl <= -setup.margin * (1 - 1e-9)
+  const rawPnl = size * dir * move
+  const liq = liquidationPrice(setup)
+  // 0 = entry, 1 = liquidation price (negative when in profit)
+  const ratio = (setup.entry - price) / (setup.entry - liq || 1)
+  // tolerance : float maths at the exact liquidation price
+  const liquidated = ratio >= 1 - 1e-9
   const pnl = liquidated ? -setup.margin : rawPnl
-  const extraMargin = liquidated ? Math.max(0, -rawPnl - setup.margin) : 0
+  const extraMargin = liquidated
+    ? Math.max(0, marginForLiquidationAt(setup, price) - setup.margin)
+    : 0
 
   return {
     size,
@@ -77,6 +133,8 @@ export function evaluate(
     pnl,
     roe: (pnl / setup.margin) * 100,
     liquidated,
+    dangerRatio: Math.max(0, ratio),
+    danger: ratio >= DANGER_RATIO,
     extraMargin,
     effectiveLeverage: size / (setup.margin + extraMargin)
   }

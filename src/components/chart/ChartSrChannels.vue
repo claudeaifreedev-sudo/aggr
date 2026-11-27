@@ -122,7 +122,7 @@
 import { Component, Prop, Vue } from 'vue-property-decorator'
 
 import Chart from './chart'
-import { collectChartCandles } from './srchannels/chartCandles'
+import { getDisplayedCandles, groupCandles } from './srchannels/chartCandles'
 import {
   DEFAULT_SR_SETTINGS,
   SrChannel,
@@ -376,7 +376,7 @@ export default class ChartSrChannels extends Vue {
           this.channels = []
           this.info = `Le graphique (${chartTimeframe}s) est plus grand que ${wanted}s : choisissez un temps ≥ au graphique`
         } else {
-          const candles = collectChartCandles(chart.chartCache.chunks, wanted)
+          const candles = groupCandles(getDisplayedCandles(chart, 1000), wanted)
 
           this.channels = computeSrChannels(candles, this.settings)
           this.info = candles.length

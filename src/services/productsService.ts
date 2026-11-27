@@ -210,6 +210,15 @@ async function fetchExchangeProducts(
     } catch (error) {
       console.error(`[${exchangeId}] couldn't parse non-json products`, error)
 
+      // make the failure visible : with one failing endpoint NO product is updated
+      store.dispatch('app/showNotice', {
+        id: exchangeId + '-products-error',
+        type: 'error',
+        title: `${exchangeId} products : ${endpoint.url} failed (${
+          error && error.message
+        })`
+      })
+
       data[endpoints.indexOf(instruction)] = null
     }
   }

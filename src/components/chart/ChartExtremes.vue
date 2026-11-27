@@ -62,7 +62,7 @@ import { Component, Prop, Vue } from 'vue-property-decorator'
 
 import Chart from './chart'
 import { formatMarketPrice } from '@/services/productsService'
-import { collectChartCandles } from './srchannels/chartCandles'
+import { getDisplayedCandles } from './srchannels/chartCandles'
 
 const SETTINGS_KEY = 'aggr-extremes'
 const COLORS = { high: '#00e676', low: '#2979ff' }
@@ -255,9 +255,26 @@ export default class ChartExtremes extends Vue {
     let highBar = null
     let lowBar = null
 
-    for (const bar of collectChartCandles(chart.chartCache.chunks)) {
-      if (bar.time < from || bar.time > to) {
-        continue
+    const candles = getDisplayedCandles(chart, 400)
+    // first candle >= from (candles are sorted by time)
+    let lo = 0
+    let hi = candles.length
+
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+
+      if (candles[mid].time < from) {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+
+    for (let i = lo; i < candles.length; i++) {
+      const bar = candles[i]
+
+      if (bar.time > to) {
+        break
       }
 
       if (!highBar || bar.high > highBar.high) {

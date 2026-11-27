@@ -253,6 +253,24 @@
             {{ choice.label }}
           </button>
         </div>
+        <div v-if="positions.length > 1" class="chart-position__choices">
+          <button
+            v-for="(item, i) in positions"
+            :key="item.id"
+            type="button"
+            class="chart-position__btn"
+            :class="isTargeted(item) && '-on'"
+            :style="{
+              borderColor: entryColorOf(i),
+              color: entryColorOf(i),
+              backgroundColor: isTargeted(item) ? entryColorOf(i) + '40' : null
+            }"
+            :title="'Agir sur la position #' + (i + 1)"
+            @click="draft.targetId = item.id"
+          >
+            #{{ i + 1 }}
+          </button>
+        </div>
         <div
           v-for="(row, index) in panelRows"
           :key="index"
@@ -375,6 +393,8 @@ interface Draft {
   x: number
   y: number
   suggested: Choice
+  /** position the menu acts on (null = automatic : 1st one without this TP / SL, else the active one) */
+  targetId: number | null
   hover: Choice | null
 }
 
@@ -690,7 +710,58 @@ export default class ChartPosition extends Vue {
 
   /** choice whose details are shown : hovered one, else the suggested one */
   get panelView(): Choice {
-    return this.draft ? this.draft.hover || this.draft.suggested : 'buy'
+    return this.draft
+      ? this.draft.hover || this.suggestedFor(this.draft)
+      : 'buy'
+  }
+
+  /** suggestion recomputed for the position currently targeted by the menu */
+  suggestedFor(draft: Draft): Choice {
+    const id = draft.targetId !== null ? draft.targetId : this.activeId
+    const position = this.positions.find(item => item.id === id)
+
+    if (!position) {
+      return draft.suggested
+    }
+
+    const dir = position.side === 'buy' ? 1 : -1
+
+    return (draft.price - position.entry) * dir > 0 ? 'tp' : 'sl'
+  }
+
+  /** first position without this target, else the active one */
+  resolveTarget(kind: 'tp' | 'sl'): number {
+    const free = this.positions.find(item => !item[kind])
+
+    return free ? free.id : this.activeId
+  }
+
+  /** position the menu currently acts on */
+  get panelPosition(): Position | null {
+    const draft = this.draft
+
+    if (!draft) {
+      return null
+    }
+
+    const view = this.panelView
+    let id = draft.targetId
+
+    if (id === null) {
+      id = view === 'tp' || view === 'sl' ? this.resolveTarget(view) : this.activeId
+    }
+
+    return this.positions.find(item => item.id === id) || null
+  }
+
+  isTargeted(item: Position): boolean {
+    const target = this.panelPosition
+
+    return !!target && target.id === item.id
+  }
+
+  entryColorOf(index: number): string {
+    return ENTRY_PALETTE[index % ENTRY_PALETTE.length]
   }
 
   get panelRows(): TooltipRow[] {
@@ -704,7 +775,7 @@ export default class ChartPosition extends Vue {
     const rows: TooltipRow[] = []
 
     if (view === 'tp' || view === 'sl') {
-      const position = this.position
+      const position = this.panelPosition
 
       if (!position) {
         return rows
@@ -1046,6 +1117,7 @@ export default class ChartPosition extends Vue {
       x: cursor.x,
       y: cursor.y,
       suggested: this.suggestChoice(cursor),
+      targetId: null,
       hover: null
     }
   }
@@ -1062,8 +1134,19 @@ export default class ChartPosition extends Vue {
     }
 
     if (choice === 'tp' || choice === 'sl') {
-      this.placeTarget(choice, draft.price)
+      this.placeTarget(
+        choice,
+        draft.price,
+        draft.targetId !== null ? draft.targetId : undefined
+      )
     } else {
+      if (
+        draft.targetId !== null &&
+        this.positions.some(item => item.id === draft.targetId)
+      ) {
+        this.activeId = draft.targetId
+      }
+
       this.placeEntry(draft.price, choice, true)
       this.side = choice
       this.saveSettings()
@@ -1072,15 +1155,18 @@ export default class ChartPosition extends Vue {
     this.draft = null
   }
 
-  placeTarget(kind: 'tp' | 'sl', price: number) {
-    if (!this.position) {
+  placeTarget(kind: 'tp' | 'sl', price: number, targetId?: number) {
+    if (!this.positions.length) {
       return
     }
 
     // the 1st TP (SL) placed goes to the 1st position that has none,
     // when every position has one it goes to the active position
-    const free = this.positions.find(item => !item[kind])
-    const id = free ? free.id : this.activeId
+    const id =
+      targetId !== undefined &&
+      this.positions.some(item => item.id === targetId)
+        ? targetId
+        : this.resolveTarget(kind)
 
     this.activeId = id
     this.positions = this.positions.map(item =>
@@ -1274,9 +1360,9 @@ export default class ChartPosition extends Vue {
             false,
             `${tag}TP ${this.fmtPrice(position.tp)} (${this.fmtPct(
               result.pricePct
-            )}) · ${this.fmtMoney(result.pnl)} ${position.currency} (${this.fmtPct(
+            )} prix) · ${this.fmtMoney(result.pnl)} ${position.currency} (${this.fmtPct(
               result.roe
-            )} marge)`,
+            )} marge, ×${position.leverage})`,
             COLORS.takeProfit
           )
         }
@@ -1291,9 +1377,9 @@ export default class ChartPosition extends Vue {
             false,
             `${tag}SL ${this.fmtPrice(position.sl)} (${this.fmtPct(
               result.pricePct
-            )}) · ${this.fmtMoney(result.pnl)} ${position.currency} (${this.fmtPct(
+            )} prix) · ${this.fmtMoney(result.pnl)} ${position.currency} (${this.fmtPct(
               result.roe
-            )} marge)`,
+            )} marge, ×${position.leverage})`,
             COLORS.stopLoss
           )
         }

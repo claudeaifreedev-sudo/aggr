@@ -29,6 +29,7 @@ const REVERSE_MATCH_REGEX = /(\w+)[^a-z0-9]/i
 const COMMON_FUTURES_SUFFIX_REGEX = /[HUZ_-]\d{2}/
 const PARSE_MARKET_REGEX = /([^:]*):(.*)/
 const BITUNIX_PERP_REGEX = /[A-Z]/
+const OKEX_XPERP_REGEX = /_UM_XPERP/i
 
 const stablecoins = [
   'USDT',
@@ -366,6 +367,11 @@ export function getMarketProduct(exchangeId, symbol, noStable?: boolean) {
     type = 'perp'
   }
 
+  // OKX X-Perps (ex: BTW-USD_UM_XPERP-311031) : far dated, behave like perpetuals
+  if (exchangeId === 'OKEX' && OKEX_XPERP_REGEX.test(symbol)) {
+    type = 'perp'
+  }
+
   let localSymbol = symbol
 
   if (exchangeId === 'BYBIT' || exchangeId === 'GATEIO') {
@@ -394,6 +400,8 @@ export function getMarketProduct(exchangeId, symbol, noStable?: boolean) {
     localSymbol = localSymbol
       .replace(DASH_SPOT_REGEX, '')
       .replace(/PERP$/, 'USDC')
+  } else if (exchangeId === 'OKEX') {
+    localSymbol = localSymbol.replace(OKEX_XPERP_REGEX, '')
   }
 
   localSymbol = localSymbol

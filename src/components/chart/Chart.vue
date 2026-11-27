@@ -76,6 +76,12 @@
       :get-chart="getChart"
     />
 
+    <chart-extremes
+      v-if="chartReady"
+      :pane-id="paneId"
+      :get-chart="getChart"
+    />
+
     <chart-drawings
       v-if="chartReady"
       :pane-id="paneId"
@@ -110,6 +116,7 @@ import IndicatorsOverlay from '@/components/chart/IndicatorsOverlay.vue'
 import MarketsOverlay from '@/components/chart/MarketsOverlay.vue'
 import ChartDrawings from '@/components/chart/ChartDrawings.vue'
 import ChartSrChannels from '@/components/chart/ChartSrChannels.vue'
+import ChartExtremes from '@/components/chart/ChartExtremes.vue'
 import ChartPosition from '@/components/chart/ChartPosition.vue'
 import {
   DrawingType,
@@ -129,6 +136,7 @@ import { Trade } from '@/types/types'
     MarketsOverlay,
     ChartDrawings,
     ChartSrChannels,
+    ChartExtremes,
     ChartPosition,
     AlertsList,
     Btn

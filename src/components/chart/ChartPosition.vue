@@ -130,8 +130,8 @@
           @change="onActiveChange"
           @keydown.stop
         >
-          <option v-for="item in positions" :key="item.id" :value="item.id">
-            #{{ item.id }} {{ item.side === 'buy' ? 'Achat' : 'Vente' }}
+          <option v-for="(item, i) in positions" :key="item.id" :value="item.id">
+            #{{ i + 1 }} {{ item.side === 'buy' ? 'Achat' : 'Vente' }}
           </option>
         </select>
         <button
@@ -204,10 +204,18 @@
           v-for="line in lines"
           :key="line.key"
           class="chart-position__line"
-          :class="line.dashed && '-dashed'"
-          :style="{ top: line.y + 'px', color: line.color }"
+          :class="[line.dashed && '-dashed', line.dotted && '-dotted']"
+          :style="{ top: line.y + 'px', color: line.color, opacity: line.opacity }"
         >
-          <span class="chart-position__label">{{ line.label }}</span>
+          <span
+            class="chart-position__label"
+            :style="{
+              color: line.labelColor || line.color,
+              left: line.labelLeft === null ? null : line.labelLeft + 'px',
+              right: line.labelLeft === null ? null : 'auto'
+            }"
+            >{{ line.label }}</span
+          >
         </div>
       </template>
 
@@ -304,6 +312,22 @@ const GESTURES = {
 
 const SETTINGS_KEY = 'aggr-position-simulator'
 
+/** entry color of the 1st, 2nd, 3rd ... position (then it loops) */
+const ENTRY_PALETTE = [
+  '#4aa3ff',
+  '#b388ff',
+  '#ff80ab',
+  '#ffd740',
+  '#69f0ae',
+  '#40c4ff',
+  '#ff9e80'
+]
+/** each next position is this much more transparent (10%) */
+const OPACITY_STEP = 0.1
+const MIN_OPACITY = 0.4
+/** each next position's labels are shifted by this many px to the right */
+const LABEL_STEP = 100
+
 const COLORS = {
   entry: '#4aa3ff',
   liquidation: '#ff9800',
@@ -360,6 +384,13 @@ interface RenderedLine {
   color: string
   dashed: boolean
   label: string
+  /** text color when it differs from the line color (TP green, SL red) */
+  labelColor?: string
+  dotted?: boolean
+  /** 1 = full, lower for the next positions */
+  opacity: number
+  /** x of the label (px, null = right aligned) : staggered when there are several positions */
+  labelLeft: number | null
 }
 
 interface TooltipRow {
@@ -1046,8 +1077,12 @@ export default class ChartPosition extends Vue {
       return
     }
 
-    const id = this.activeId
+    // the 1st TP (SL) placed goes to the 1st position that has none,
+    // when every position has one it goes to the active position
+    const free = this.positions.find(item => !item[kind])
+    const id = free ? free.id : this.activeId
 
+    this.activeId = id
     this.positions = this.positions.map(item =>
       item.id === id
         ? {
@@ -1158,32 +1193,48 @@ export default class ChartPosition extends Vue {
     }
 
     const lines: RenderedLine[] = []
-    const add = (
-      key: string,
-      price: number,
-      color: string,
-      dashed: boolean,
-      label: string
-    ) => {
-      const y = api.priceToCoordinate(price) as number | null
-
-      if (y !== null && typeof y !== 'undefined') {
-        lines.push({ key, y, color, dashed, label })
-      }
-    }
-
     if (this.enabled) {
       const several = this.positions.length > 1
 
       for (const position of this.positions) {
+        const index = this.positions.indexOf(position)
+        const opacity = Math.max(MIN_OPACITY, 1 - index * OPACITY_STEP)
+        // labels : 1st at the left, 2nd 100px further, ... the last ones stack up at the right
+        const labelLeft = Math.min(8 + index * LABEL_STEP, Math.max(8, plot.width - 280))
+        const entryColor = ENTRY_PALETTE[index % ENTRY_PALETTE.length]
+        const add = (
+          key: string,
+          price: number,
+          color: string,
+          dashed: boolean,
+          label: string,
+          labelColor?: string,
+          dotted?: boolean
+        ) => {
+          const y = api.priceToCoordinate(price) as number | null
+
+          if (y !== null && typeof y !== 'undefined') {
+            lines.push({
+              key,
+              y,
+              color,
+              dashed,
+              dotted,
+              label,
+              labelColor,
+              opacity,
+              labelLeft
+            })
+          }
+        }
         const setup = this.setupOf(position)
         const key = String(position.id)
-        const tag = several ? `#${position.id} ` : ''
+        const tag = several ? `#${index + 1} ` : ''
 
         add(
           key + ':entry',
           position.entry,
-          COLORS.entry,
+          entryColor,
           false,
           `${tag}${this.sideLabel(position.side)} ×${position.leverage} · ${this.fmtPrice(
             position.entry
@@ -1219,11 +1270,14 @@ export default class ChartPosition extends Vue {
           add(
             key + ':tp',
             position.tp,
-            COLORS.takeProfit,
+            entryColor,
             false,
-            `${tag}TP ${this.fmtPrice(position.tp)} · ${this.fmtMoney(result.pnl)} ${
-              position.currency
-            } (${this.fmtPct(result.roe)})`
+            `${tag}TP ${this.fmtPrice(position.tp)} (${this.fmtPct(
+              result.pricePct
+            )}) · ${this.fmtMoney(result.pnl)} ${position.currency} (${this.fmtPct(
+              result.roe
+            )} marge)`,
+            COLORS.takeProfit
           )
         }
 
@@ -1233,11 +1287,14 @@ export default class ChartPosition extends Vue {
           add(
             key + ':sl',
             position.sl,
-            COLORS.stopLoss,
+            entryColor,
             false,
-            `${tag}SL ${this.fmtPrice(position.sl)} · ${this.fmtMoney(result.pnl)} ${
-              position.currency
-            } (${this.fmtPct(result.roe)})`
+            `${tag}SL ${this.fmtPrice(position.sl)} (${this.fmtPct(
+              result.pricePct
+            )}) · ${this.fmtMoney(result.pnl)} ${position.currency} (${this.fmtPct(
+              result.roe
+            )} marge)`,
+            COLORS.stopLoss
           )
         }
       }
@@ -1252,6 +1309,8 @@ export default class ChartPosition extends Vue {
           y,
           color: COLORS.draft,
           dashed: true,
+          opacity: 1,
+          labelLeft: null,
           label: this.fmtPrice(this.draft.price)
         })
       }
@@ -1267,7 +1326,7 @@ export default class ChartPosition extends Vue {
       [plot.left, plot.top, plot.width, plot.height].join(',') +
       '|' +
       lines
-        .map(line => `${line.key}:${Math.round(line.y * 2) / 2}:${line.label}`)
+        .map(line => `${line.key}:${Math.round(line.y * 2) / 2}:${line.label}:${line.opacity}:${line.labelLeft}`)
         .join('#')
 
     if (signature === this.signature) {

@@ -96,6 +96,15 @@
               @keydown.stop
             />
           </label>
+          <label title="Calcule les SR sur des bougies de cette durée (regroupées depuis le graphique)">
+            Temps
+            <select :value="settings.timeframe" @change="onTimeframe" @keydown.stop>
+              <option v-for="tf in TIMEFRAMES" :key="tf.value" :value="tf.value">
+                {{ tf.label }}
+              </option>
+            </select>
+          </label>
+          <div v-if="info" class="chart-sr__info">{{ info }}</div>
           <label>
             Source
             <select :value="settings.source" @change="onSource" @keydown.stop>
@@ -113,8 +122,8 @@
 import { Component, Prop, Vue } from 'vue-property-decorator'
 
 import Chart from './chart'
+import { collectChartCandles } from './srchannels/chartCandles'
 import {
-  Candle,
   DEFAULT_SR_SETTINGS,
   SrChannel,
   SrSettings,
@@ -123,6 +132,21 @@ import {
 } from './srchannels/srChannels'
 
 const SETTINGS_KEY = 'aggr-sr-channels'
+
+/** timeframes offered for the channels (0 = the chart's own timeframe) */
+const TIMEFRAMES = [
+  { value: 0, label: 'Graphique' },
+  { value: 60, label: '1 min' },
+  { value: 180, label: '3 min' },
+  { value: 300, label: '5 min' },
+  { value: 600, label: '10 min' },
+  { value: 900, label: '15 min' },
+  { value: 1800, label: '30 min' },
+  { value: 3600, label: '1 h' },
+  { value: 7200, label: '2 h' },
+  { value: 14400, label: '4 h' },
+  { value: 86400, label: '1 jour' }
+]
 
 /** channels are recomputed at most every N ms (or when a new bar appears) */
 const RECOMPUTE_EVERY = 2000
@@ -158,7 +182,13 @@ export default class ChartSrChannels extends Vue {
 
   enabled = false
   showSettings = false
-  settings: SrSettings = { ...DEFAULT_SR_SETTINGS }
+  settings: SrSettings & { timeframe: number } = {
+    ...DEFAULT_SR_SETTINGS,
+    timeframe: 0
+  }
+  TIMEFRAMES = TIMEFRAMES
+  /** message under the settings (candle count, missing history ...) */
+  info = ''
 
   bands: Band[] = []
   root: Frame = { left: 0, top: 0, width: 0, height: 0 }
@@ -192,7 +222,11 @@ export default class ChartSrChannels extends Vue {
 
       if (saved) {
         this.enabled = saved.enabled === true
-        this.settings = { ...DEFAULT_SR_SETTINGS, ...saved.settings }
+        this.settings = {
+          ...DEFAULT_SR_SETTINGS,
+          timeframe: 0,
+          ...saved.settings
+        }
       }
     } catch (error) {
       // storage unavailable : defaults
@@ -226,6 +260,15 @@ export default class ChartSrChannels extends Vue {
       [key]: isFinite(value) ? Math.min(max, Math.max(min, value)) : current
     }
     input.value = String((this.settings as any)[key])
+    this.computedKey = ''
+    this.save()
+  }
+
+  onTimeframe(event: Event) {
+    this.settings = {
+      ...this.settings,
+      timeframe: +(event.target as HTMLSelectElement).value || 0
+    }
     this.computedKey = ''
     this.save()
   }
@@ -273,37 +316,6 @@ export default class ChartSrChannels extends Vue {
     this.refresh()
   }
 
-  /**
-   * candles of the chart (aggregated bars kept in the chart cache)
-   */
-  collectCandles(chart: Chart): Candle[] {
-    const candles: Candle[] = []
-
-    for (const chunk of chart.chartCache.chunks) {
-      for (const bar of chunk.bars) {
-        if (
-          bar &&
-          !bar.empty &&
-          isFinite(bar.high) &&
-          isFinite(bar.low) &&
-          isFinite(bar.open) &&
-          isFinite(bar.close) &&
-          bar.high !== null &&
-          bar.low !== null
-        ) {
-          candles.push({
-            open: bar.open,
-            high: bar.high,
-            low: bar.low,
-            close: bar.close
-          })
-        }
-      }
-    }
-
-    return candles
-  }
-
   refresh() {
     const chart = this.getChart()
 
@@ -346,7 +358,8 @@ export default class ChartSrChannels extends Vue {
       chunks.length,
       lastChunk ? lastChunk.to : 0,
       lastChunk ? lastChunk.bars.length : 0,
-      JSON.stringify(this.settings)
+      JSON.stringify(this.settings),
+      (chart as any).timeframe
     ].join('|')
     const now = Date.now()
 
@@ -355,10 +368,24 @@ export default class ChartSrChannels extends Vue {
       this.computedAt = now
 
       try {
-        this.channels = computeSrChannels(
-          this.collectCandles(chart),
-          this.settings
-        )
+        const chartTimeframe = +(chart as any).timeframe || 0
+        const wanted = this.settings.timeframe
+
+        if (wanted && chartTimeframe && wanted < chartTimeframe) {
+          // can't build 1 min candles out of 5 min candles
+          this.channels = []
+          this.info = `Le graphique (${chartTimeframe}s) est plus grand que ${wanted}s : choisissez un temps ≥ au graphique`
+        } else {
+          const candles = collectChartCandles(chart.chartCache.chunks, wanted)
+
+          this.channels = computeSrChannels(candles, this.settings)
+          this.info = candles.length
+            ? `${candles.length} bougies` +
+              (candles.length < this.settings.prd * 2 + 2 + 30
+                ? ' (peu : reculez dans le temps pour charger plus d’historique)'
+                : '')
+            : ''
+        }
       } catch (error) {
         console.error('[chart-sr] computation failed', error)
         this.channels = []
@@ -419,7 +446,7 @@ export default class ChartSrChannels extends Vue {
 <style lang="scss" scoped>
 .chart-sr {
   position: absolute;
-  z-index: 1;
+  z-index: 2;
   overflow: hidden;
   pointer-events: none;
   font-size: 12px;
@@ -462,6 +489,12 @@ export default class ChartSrChannels extends Vue {
     &.-on {
       border-color: #4aa3ff;
     }
+  }
+
+  &__info {
+    max-width: 170px;
+    opacity: 0.7;
+    font-size: 11px;
   }
 
   &__settings {

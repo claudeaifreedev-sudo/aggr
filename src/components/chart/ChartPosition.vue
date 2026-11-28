@@ -152,6 +152,15 @@
         >
           Tout
         </button>
+        <button
+          v-if="positions.length"
+          type="button"
+          class="chart-position__btn"
+          title="Envoyer les positions #1…#n (avec TP / SL) au connecteur local aggr-bridge"
+          @click="sendToBridge"
+        >
+          Bridge
+        </button>
         <span v-if="notice" class="chart-position__notice">{{ notice }}</span>
       </template>
       </div>
@@ -361,6 +370,9 @@ interface Frame {
   width: number
   height: number
 }
+
+const BRIDGE_URL = 'http://127.0.0.1:8787'
+const BRIDGE_TOKEN_KEY = 'aggr-bridge-token'
 
 interface Position {
   id: number
@@ -1204,6 +1216,101 @@ export default class ChartPosition extends Vue {
     this.activeId = 0
     this.armed = null
     this.draft = null
+  }
+
+  /**
+   * Sends the simulated positions (#1 ... #n, same order as the labels) to the
+   * local aggr-bridge program. Nothing is traded from here : the bridge only
+   * stores them, orders are confirmed in its own page.
+   */
+  async sendToBridge(retry: any = true) {
+    const chart = this.getChart()
+
+    if (!this.positions.length) {
+      return
+    }
+
+    let token = ''
+    try {
+      token = localStorage.getItem(BRIDGE_TOKEN_KEY) || ''
+    } catch (error) {
+      // storage blocked : the token is asked every time
+    }
+
+    if (!token) {
+      token = (
+        window.prompt(
+          'Jeton aggr-bridge (onglet Réglages du connecteur, à coller une seule fois) :'
+        ) || ''
+      ).trim()
+
+      if (!token) {
+        return
+      }
+    }
+
+    const payload = {
+      positions: this.positions.map((item, index) => ({
+        id: index + 1,
+        market: item.market,
+        side: item.side,
+        leverage: item.leverage,
+        margin: item.margin,
+        currency: item.currency,
+        entry: item.entry,
+        tp: item.tp || 0,
+        sl: item.sl || 0
+      })),
+      last: chart ? +chart.getPrice() || 0 : 0
+    }
+
+    try {
+      const response = await fetch(BRIDGE_URL + '/api/aggr/positions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Bridge-Token': token
+        },
+        body: JSON.stringify(payload)
+      })
+
+      if (response.status === 401) {
+        try {
+          localStorage.removeItem(BRIDGE_TOKEN_KEY)
+        } catch (error) {
+          // ignore
+        }
+
+        if (retry) {
+          return this.sendToBridge(false)
+        }
+
+        this.showNotice('Jeton refusé par le connecteur')
+        return
+      }
+
+      if (response.status === 423) {
+        this.showNotice('Connecteur verrouillé : entrez le mot de passe')
+        return
+      }
+
+      if (!response.ok) {
+        this.showNotice('Connecteur : erreur ' + response.status)
+        return
+      }
+
+      try {
+        localStorage.setItem(BRIDGE_TOKEN_KEY, token)
+      } catch (error) {
+        // ignore
+      }
+
+      this.showNotice(
+        `${payload.positions.length} position(s) envoyée(s) au connecteur`
+      )
+    } catch (error) {
+      this.showNotice('Connecteur injoignable (aggr-bridge est-il lancé ?)')
+    }
   }
 
   onActiveChange(event: Event) {

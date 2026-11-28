@@ -153,14 +153,26 @@
           Tout
         </button>
         <button
-          v-if="positions.length"
           type="button"
           class="chart-position__btn"
-          title="Envoyer les positions #1…#n (avec TP / SL) au connecteur local aggr-bridge"
-          @click="sendToBridge"
+          title="Envoyer les positions #1…#n (avec TP / SL) au connecteur local aggr-bridge, puis relire ce qu'il contient (ordres préparés dans son onglet Trader)"
+          @click="sendToBridge()"
         >
           Bridge
         </button>
+        <label
+          class="chart-position__field"
+          title="Synchronisation automatique avec le compte (via le connecteur), sans confirmation : chaque changement ici part en ordre, chaque changement du compte revient ici"
+        >
+          <input type="checkbox" :checked="autoSync" @change="toggleAutoSync($event)" />
+          Auto
+        </label>
+        <span
+          class="chart-position__link"
+          :class="linked && '-on'"
+          :title="linked ? 'Connecté au connecteur : les ordres préparés dans le bridge arrivent ici instantanément' : 'Non connecté au connecteur (cliquez sur Bridge pour saisir le jeton)'"
+          >●</span
+        >
         <span v-if="notice" class="chart-position__notice">{{ notice }}</span>
       </template>
       </div>
@@ -387,6 +399,10 @@ interface Position {
   entry: number
   tp: number | null
   sl: number | null
+  /** connector reference : a-… order sent from here, p:… position of the exchange, b-… order prepared in the bridge */
+  ref?: string
+  /** pending (order waiting) | open (position) | sim */
+  status?: string
 }
 
 interface Cursor {
@@ -463,6 +479,26 @@ export default class ChartPosition extends Vue {
   private seq = 0
   armed: 'tp' | 'sl' | null = null
   notice = ''
+  /** every change of the positions is pushed to aggr-bridge with no confirmation */
+  autoSync = false
+  /** true once the exchange state was read after enabling Auto : only then local changes may be pushed */
+  pulled = false
+  private syncTimeout: number
+  private pollTimer: number
+  private lastSig = ''
+  private lastChange = 0
+  private pushing = false
+  private pulling = false
+  /** live connection (server-sent events) with the connector */
+  linked = false
+  private stream: EventSource | null = null
+  private streamMarket = ''
+  private streamRetry = 0
+  private streamTimer = 0
+  private pullTimer = 0
+  private pullAgain = false
+  private lastWarn = 0
+  private readonly tag = Math.random().toString(36).slice(2, 8)
 
   cursor: Cursor = { inside: false, x: 0, y: 0, price: 0, last: 0 }
   lines: RenderedLine[] = []
@@ -485,13 +521,196 @@ export default class ChartPosition extends Vue {
   mounted() {
     this.raf = requestAnimationFrame(this.tick)
     window.addEventListener('keydown', this.onKeyDown)
+
+    // the connector tells us when something happens : no polling
+    if (this.readToken()) {
+      this.openStream()
+    }
+
+    if (this.autoSync) {
+      this.startPolling()
+    }
   }
 
   beforeDestroy() {
     cancelAnimationFrame(this.raf)
     window.removeEventListener('keydown', this.onKeyDown)
     window.clearTimeout(this.noticeTimeout)
+    window.clearTimeout(this.syncTimeout)
+    window.clearInterval(this.pollTimer)
+    window.clearTimeout(this.pullTimer)
+    this.closeStream()
     this.unbind()
+  }
+
+  @Watch('positions', { deep: true })
+  onPositionsChanged() {
+    if (!this.autoSync) {
+      return
+    }
+
+    // changes that come from the exchange (applyRemote) are never sent back
+    const sig = this.signature()
+    if (sig === this.lastSig) {
+      return
+    }
+    this.lastSig = sig
+    this.lastChange = Date.now()
+
+    if (!this.pulled) {
+      return
+    }
+
+    // debounced : dragging a TP / SL line sends only the final value
+    window.clearTimeout(this.syncTimeout)
+    this.syncTimeout = window.setTimeout(() => {
+      this.syncTimeout = 0
+      this.sendToBridge(false, true)
+    }, 400)
+  }
+
+  /** stable identifier of a position for the connector (the #n number changes when one is deleted) */
+  keyOf(item: Position): string {
+    return this.tag + '-' + item.id
+  }
+
+  payloadPositions() {
+    return this.positions.map((item, index) => ({
+      id: index + 1,
+      key: this.keyOf(item),
+      ref: item.ref || undefined,
+      market: item.market,
+      side: item.side,
+      leverage: item.leverage,
+      margin: item.margin,
+      currency: item.currency,
+      entry: item.entry,
+      tp: item.tp || 0,
+      sl: item.sl || 0
+    }))
+  }
+
+  signature(): string {
+    return JSON.stringify(this.payloadPositions().map(item => ({ ...item, id: 0 })))
+  }
+
+  toggleAutoSync(event?: Event) {
+    if (this.autoSync) {
+      this.stopAuto()
+      return
+    }
+
+    const unsynced = this.positions.filter(item => !item.ref).length
+    if (
+      unsynced &&
+      !window.confirm(
+        `Auto : ${unsynced} position(s) locale(s) vont être envoyées au connecteur et, si celui-ci est en synchronisation automatique, passées en ordres sur le compte choisi, sans autre confirmation. Continuer ?`
+      )
+    ) {
+      if (event && event.target) {
+        ;(event.target as HTMLInputElement).checked = false
+      }
+      return
+    }
+
+    this.autoSync = true
+    this.saveSettings()
+    this.startPolling()
+  }
+
+  stopAuto() {
+    this.autoSync = false
+    this.pulled = false
+    window.clearTimeout(this.syncTimeout)
+    this.syncTimeout = 0
+    window.clearInterval(this.pollTimer)
+    this.saveSettings()
+  }
+
+  startPolling() {
+    window.clearInterval(this.pollTimer)
+    this.pulled = false
+    this.lastSig = ''
+    this.pullFromBridge()
+    this.openStream()
+    // safety net only : the live stream does the real work (a lost signal is caught within 30 s)
+    this.pollTimer = window.setInterval(() => {
+      if (!document.hidden) {
+        this.pullFromBridge()
+      }
+    }, 30000)
+  }
+
+  /**
+   * Live connection with the connector (Server-Sent Events) : it sends a signal
+   * the moment an order is prepared in the bridge or the account changes, and
+   * we read /api/aggr/sync right then. The market is sent along so the bridge
+   * knows which chart shows what.
+   */
+  openStream() {
+    const token = this.readToken()
+    const chart = this.getChart()
+    const market = chart ? String(chart.mainIndex || '') : ''
+
+    if (!token || typeof EventSource === 'undefined') {
+      return
+    }
+
+    if (this.stream && this.streamMarket === market) {
+      return
+    }
+
+    this.closeStream()
+    this.streamMarket = market
+
+    const url =
+      BRIDGE_URL +
+      '/api/aggr/events?token=' +
+      encodeURIComponent(token) +
+      '&market=' +
+      encodeURIComponent(market)
+    const stream = new EventSource(url)
+
+    this.stream = stream
+
+    stream.addEventListener('ready', () => {
+      this.streamRetry = 0
+      this.linked = true
+      this.pullFromBridge()
+    })
+    stream.addEventListener('sync', () => this.pullFromBridge())
+    stream.addEventListener('locked', () => {
+      this.linked = false
+    })
+    stream.onerror = () => {
+      this.linked = false
+
+      // an HTTP error (locked connector, bad token) is final for the browser : retry ourselves
+      if (stream.readyState === EventSource.CLOSED && this.stream === stream) {
+        this.stream = null
+        this.streamMarket = ''
+        this.streamRetry = Math.min(this.streamRetry + 1, 6)
+        window.clearTimeout(this.streamTimer)
+        this.streamTimer = window.setTimeout(
+          () => this.openStream(),
+          this.streamRetry * 5000
+        )
+      }
+    }
+  }
+
+  closeStream() {
+    window.clearTimeout(this.streamTimer)
+
+    if (this.stream) {
+      const stream = this.stream
+
+      this.stream = null
+      this.streamMarket = ''
+      stream.close()
+    }
+
+    this.linked = false
   }
 
   @Watch('disabled')
@@ -522,6 +741,7 @@ export default class ChartPosition extends Vue {
       this.mouseMode = saved.mouseMode === true
       this.amountMode = saved.amountMode === 'size' ? 'size' : 'margin'
       this.defaultPct = sanitizeMargin(saved.defaultPct, 1)
+      this.autoSync = saved.autoSync === true
     } catch (error) {
       // storage unavailable : defaults
     }
@@ -540,7 +760,8 @@ export default class ChartPosition extends Vue {
           balance: this.balance,
           mouseMode: this.mouseMode,
           amountMode: this.amountMode,
-          defaultPct: this.defaultPct
+          defaultPct: this.defaultPct,
+          autoSync: this.autoSync
         })
       )
     } catch (error) {
@@ -1050,7 +1271,10 @@ export default class ChartPosition extends Vue {
       currency: this.currency,
       entry: this.roundPrice(price),
       tp: null,
-      sl: null
+      sl: null,
+      // an order still waiting keeps its connector reference (the bridge replaces it) ; an open position stays as it is
+      ref: previous && previous.status !== 'open' ? previous.ref : undefined,
+      status: previous && previous.status !== 'open' ? previous.status : undefined
     }
 
     // a TP / SL placed by hand never moves with the entry
@@ -1218,23 +1442,70 @@ export default class ChartPosition extends Vue {
     this.draft = null
   }
 
+  readToken(): string {
+    try {
+      return localStorage.getItem(BRIDGE_TOKEN_KEY) || ''
+    } catch (error) {
+      return '' // storage blocked : the token is asked every time
+    }
+  }
+
+  writeToken(token: string, remove = false) {
+    try {
+      if (remove) {
+        localStorage.removeItem(BRIDGE_TOKEN_KEY)
+      } else {
+        localStorage.setItem(BRIDGE_TOKEN_KEY, token)
+      }
+    } catch (error) {
+      // ignore
+    }
+  }
+
+  /** warning shown at most every 20 s (Auto polls the connector all the time) */
+  warn(message: string) {
+    if (Date.now() - this.lastWarn > 20000) {
+      this.lastWarn = Date.now()
+      this.showNotice(message)
+    }
+  }
+
   /**
    * Sends the simulated positions (#1 ... #n, same order as the labels) to the
-   * local aggr-bridge program. Nothing is traded from here : the bridge only
-   * stores them, orders are confirmed in its own page.
+   * local aggr-bridge program, then reads back what it holds (orders prepared in
+   * its Trader tab, and in Auto mode the real state of the exchange account).
+   * silent = automatic push (Auto) : no prompt.
    */
-  async sendToBridge(retry: any = true) {
+  async sendToBridge(retry: any = true, silent = false) {
     const chart = this.getChart()
 
-    if (!this.positions.length) {
+    // nothing to send : connect (the token is asked once) and read what the bridge holds
+    if (!this.positions.length && !silent) {
+      if (!this.readToken()) {
+        const typed = (
+          window.prompt(
+            'Jeton aggr-bridge (onglet Réglages du connecteur, à coller une seule fois) :'
+          ) || ''
+        ).trim()
+
+        if (!typed) {
+          return
+        }
+
+        this.writeToken(typed)
+      }
+
+      this.openStream()
+      await this.pullFromBridge(true)
       return
     }
 
-    let token = ''
-    try {
-      token = localStorage.getItem(BRIDGE_TOKEN_KEY) || ''
-    } catch (error) {
-      // storage blocked : the token is asked every time
+    let token = this.readToken()
+
+    if (!token && silent) {
+      this.showNotice('Auto : jeton aggr-bridge manquant, cliquez une fois sur Bridge')
+      this.stopAuto()
+      return
     }
 
     if (!token) {
@@ -1250,20 +1521,14 @@ export default class ChartPosition extends Vue {
     }
 
     const payload = {
-      positions: this.positions.map((item, index) => ({
-        id: index + 1,
-        market: item.market,
-        side: item.side,
-        leverage: item.leverage,
-        margin: item.margin,
-        currency: item.currency,
-        entry: item.entry,
-        tp: item.tp || 0,
-        sl: item.sl || 0
-      })),
-      last: chart ? +chart.getPrice() || 0 : 0
+      positions: this.payloadPositions(),
+      last: chart ? +chart.getPrice() || 0 : 0,
+      market: chart ? chart.mainIndex : '',
+      // deletions are only understood once the exchange state has been read
+      sync: this.autoSync && this.pulled
     }
 
+    this.pushing = true
     try {
       const response = await fetch(BRIDGE_URL + '/api/aggr/positions', {
         method: 'POST',
@@ -1275,13 +1540,10 @@ export default class ChartPosition extends Vue {
       })
 
       if (response.status === 401) {
-        try {
-          localStorage.removeItem(BRIDGE_TOKEN_KEY)
-        } catch (error) {
-          // ignore
-        }
+        this.writeToken('', true)
+        this.closeStream()
 
-        if (retry) {
+        if (retry && !silent) {
           return this.sendToBridge(false)
         }
 
@@ -1299,18 +1561,223 @@ export default class ChartPosition extends Vue {
         return
       }
 
-      try {
-        localStorage.setItem(BRIDGE_TOKEN_KEY, token)
-      } catch (error) {
-        // ignore
+      this.writeToken(token)
+      this.openStream()
+      this.lastChange = Date.now()
+
+      if (!silent) {
+        this.showNotice(
+          `${payload.positions.length} position(s) envoyée(s) au connecteur`
+        )
+        // read back right away (orders prepared in the bridge Trader tab)
+        window.setTimeout(() => this.pullFromBridge(true), 600)
+      }
+    } catch (error) {
+      this.warn('Connecteur injoignable (aggr-bridge est-il lancé ?)')
+    } finally {
+      this.pushing = false
+    }
+  }
+
+  /**
+   * Reads /api/aggr/sync : orders prepared in the bridge (b-…) and, when the
+   * connector is in automatic mode, the orders / positions of the exchange account.
+   */
+  async pullFromBridge(manual = false) {
+    if (this.pulling) {
+      // a signal arrived while reading : read again right after (never lose an event)
+      this.pullAgain = true
+      return
+    }
+
+    const token = this.readToken()
+    if (!token) {
+      if (manual) {
+        this.showNotice('Cliquez d’abord sur Bridge pour saisir le jeton')
+      } else {
+        this.warn('Auto : jeton aggr-bridge manquant, cliquez une fois sur Bridge')
+      }
+      return
+    }
+
+    this.pulling = true
+    try {
+      const response = await fetch(BRIDGE_URL + '/api/aggr/sync', {
+        headers: { 'X-Bridge-Token': token }
+      })
+
+      if (response.status === 401) {
+        this.writeToken('', true)
+        this.warn('Jeton refusé par le connecteur')
+        return
       }
 
-      this.showNotice(
-        `${payload.positions.length} position(s) envoyée(s) au connecteur`
-      )
+      if (response.status === 423) {
+        this.warn('Connecteur verrouillé : entrez le mot de passe')
+        return
+      }
+
+      if (!response.ok) {
+        this.warn('Connecteur : erreur ' + response.status)
+        return
+      }
+
+      const data = await response.json()
+
+      // a local change is on its way : the answer may be older than it
+      const busy =
+        this.pushing ||
+        !!this.syncTimeout ||
+        (!manual && Date.now() - this.lastChange < 2500)
+
+      if (manual) {
+        this.showNotice(
+          (data.items || []).length
+            ? 'Connecté au connecteur'
+            : 'Connecté au connecteur : rien à recevoir pour le moment'
+        )
+      }
+
+      if (busy && !manual) {
+        // a local change is on its way : read again just after it settled
+        this.schedulePull(2700)
+      }
+
+      if (!busy) {
+        this.applyRemote(data)
+
+        // the exchange state is known : local changes may now be pushed
+        // (a connector error leaves it unknown : nothing is pushed)
+        if (this.autoSync && data.autoSync && !data.error) {
+          this.pulled = true
+        }
+      }
+
+      if (this.autoSync) {
+        const messages = Object.values(data.errors || {}) as string[]
+        if (data.error) {
+          this.warn('Connecteur : ' + data.error)
+        } else if (messages.length) {
+          this.warn('Connecteur : ' + messages[0])
+        } else if (!data.autoSync) {
+          this.warn('Connecteur : activez la synchronisation automatique (Réglages)')
+        }
+      }
     } catch (error) {
-      this.showNotice('Connecteur injoignable (aggr-bridge est-il lancé ?)')
+      if (manual) {
+        this.showNotice('Connecteur injoignable (aggr-bridge est-il lancé ?)')
+      } else {
+        this.warn('Connecteur injoignable (aggr-bridge est-il lancé ?)')
+      }
+    } finally {
+      this.pulling = false
+
+      if (this.pullAgain) {
+        this.pullAgain = false
+        this.pullFromBridge()
+      }
     }
+  }
+
+  schedulePull(delay: number) {
+    window.clearTimeout(this.pullTimer)
+    this.pullTimer = window.setTimeout(() => this.pullFromBridge(), delay)
+  }
+
+  /** merges the connector state into the simulated positions (only the chart market) */
+  applyRemote(data: any) {
+    const chart = this.getChart()
+    if (!chart) {
+      return
+    }
+
+    const market = chart.mainIndex
+    const last = +chart.getPrice() || 0
+    const items: any[] = (data.items || []).filter(
+      (item: any) => item.market === market
+    )
+    const known = new Set<string>()
+    let next = this.positions.slice()
+    let changed = false
+
+    for (const remote of items) {
+      known.add(remote.ref)
+
+      const index = next.findIndex(
+        item =>
+          item.ref === remote.ref ||
+          (!!remote.key && this.keyOf(item) === remote.key)
+      )
+
+      const values = {
+        side: remote.side,
+        leverage: remote.leverage || 10,
+        margin: remote.margin,
+        entry: remote.entry > 0 ? remote.entry : last,
+        tp: remote.tp > 0 ? remote.tp : null,
+        sl: remote.sl > 0 ? remote.sl : null,
+        ref: remote.ref,
+        status: remote.status
+      }
+
+      if (index < 0) {
+        next.push({
+          id: ++this.seq,
+          tpAuto: false,
+          slAuto: false,
+          market,
+          currency: remote.currency || this.currency,
+          ...values
+        } as Position)
+        changed = true
+        continue
+      }
+
+      const local = next[index]
+
+      if (
+        local.side !== values.side ||
+        local.leverage !== values.leverage ||
+        local.margin !== values.margin ||
+        local.entry !== values.entry ||
+        local.tp !== values.tp ||
+        local.sl !== values.sl ||
+        local.ref !== values.ref ||
+        local.status !== values.status
+      ) {
+        next[index] = {
+          ...local,
+          ...values,
+          tpAuto: local.tp === values.tp ? local.tpAuto : false,
+          slAuto: local.sl === values.sl ? local.slAuto : false
+        }
+        changed = true
+      }
+    }
+
+    // gone from the exchange (filled then closed, cancelled by hand ...) : removed here too.
+    // Orders prepared in the bridge (b-…) are only removed by the user.
+    if (data.autoSync && !data.error) {
+      const kept = next.filter(
+        item => !item.ref || item.ref.startsWith('b-') || known.has(item.ref)
+      )
+      if (kept.length !== next.length) {
+        next = kept
+        changed = true
+      }
+    }
+
+    if (!changed) {
+      return
+    }
+
+    this.positions = next
+    if (!next.some(item => item.id === this.activeId)) {
+      this.activeId = next.length ? next[next.length - 1].id : 0
+    }
+
+    // what comes from the connector is not a local change : never sent back
+    this.lastSig = this.signature()
   }
 
   onActiveChange(event: Event) {
@@ -1377,11 +1844,20 @@ export default class ChartPosition extends Vue {
       height: Math.round(canvasRect.height)
     }
 
+    // the connector must know which market this chart shows
+    if (this.stream && this.streamMarket !== String(chart.mainIndex || '')) {
+      this.openStream()
+    }
+
     // the simulated position belongs to one market
     if (
       this.positions.length &&
       this.positions.some(item => item.market !== chart.mainIndex)
     ) {
+      // switching chart is not a deletion : nothing is sent until the new market has been read again
+      this.pulled = false
+      this.lastSig = ''
+      this.lastChange = 0
       this.clearAll()
     }
 
@@ -1784,6 +2260,16 @@ export default class ChartPosition extends Vue {
       &.-wide {
         width: 76px;
       }
+    }
+  }
+
+  &__link {
+    opacity: 0.35;
+    color: #9e9e9e;
+
+    &.-on {
+      opacity: 1;
+      color: #00c853;
     }
   }
 

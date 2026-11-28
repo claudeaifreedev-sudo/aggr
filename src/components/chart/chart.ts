@@ -2430,9 +2430,15 @@ export default class Chart {
       return
     }
 
+    // timeframes of the aggr API (the connector has its own rules : whole minutes)
+    const bridgeOnly = this.historicalMarkets.every(market =>
+      historicalService.isBridgeOnly(market)
+    )
+
     if (
+      !bridgeOnly &&
       store.state.app.apiSupportedTimeframes.indexOf(timeframe.toString()) ===
-      -1
+        -1
     ) {
       return
     }

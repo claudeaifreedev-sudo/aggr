@@ -19,39 +19,153 @@ export interface HistoricalResponse {
   initialPrices: InitialPrices
 }
 
+/**
+ * Local connector (aggr-bridge) : serves the candles of exchanges for markets
+ * the aggr API doesn't know (ex: a freshly listed OKX perpetual).
+ * Candles only : the volume has no buy / sell split.
+ */
+const BRIDGE_HISTORY_URL = 'http://127.0.0.1:8787/history'
+const BRIDGE_HISTORY_KEY = 'aggr-bridge-history'
+const BRIDGE_HISTORY_EXCHANGES = /^OKEX:/i
+
 class HistoricalService extends EventEmitter {
   url: string
   promisesOfData: { [keyword: string]: Promise<HistoricalResponse> } = {}
+  /** the connector answered the last time we asked (remembered between visits) */
+  bridgeOk = false
 
   constructor() {
     super()
 
     this.url = getApiUrl('historical')
+
+    try {
+      this.bridgeOk = localStorage.getItem(BRIDGE_HISTORY_KEY) === '1'
+    } catch (error) {
+      // storage unavailable
+    }
+
+    this.pingBridge()
+  }
+
+  pingBridge() {
+    fetch(BRIDGE_HISTORY_URL + '/ping')
+      .then(response => {
+        this.setBridgeOk(response.ok)
+      })
+      .catch(() => {
+        this.setBridgeOk(false)
+      })
+  }
+
+  setBridgeOk(value: boolean) {
+    this.bridgeOk = value
+
+    try {
+      localStorage.setItem(BRIDGE_HISTORY_KEY, value ? '1' : '0')
+    } catch (error) {
+      // ignore
+    }
+  }
+
+  /** market without history on the aggr API, but available through the connector */
+  isBridgeOnly(market: string): boolean {
+    return (
+      this.bridgeOk &&
+      BRIDGE_HISTORY_EXCHANGES.test(market) &&
+      store.state.app.historicalMarkets.indexOf(market) === -1
+    )
   }
 
   filterOutUnavailableMarkets(markets: string[]) {
     return markets.filter(
-      market => store.state.app.historicalMarkets.indexOf(market) !== -1
+      market =>
+        store.state.app.historicalMarkets.indexOf(market) !== -1 ||
+        this.isBridgeOnly(market)
     )
   }
 
-  getApiUrl(from, to, timeframe, markets) {
+  getApiUrl(from, to, timeframe, markets, base = this.url) {
     const params = [from, to, (timeframe * 1000).toString()]
 
     if (markets && markets.length) {
       params.push(encodeURIComponent(markets.join('+')))
     }
 
-    return `${this.url}/${params.join('/')}`
+    return `${base}/${params.join('/')}`
   }
 
+  /**
+   * Markets of the aggr API and markets of the connector are fetched side by
+   * side then merged (a failing source never hides the other one)
+   */
   fetch(
     from: number,
     to: number,
     timeframe: number,
     markets: string[]
   ): Promise<HistoricalResponse> {
-    const url = this.getApiUrl(from, to, timeframe, markets)
+    const bridgeMarkets = markets.filter(market => this.isBridgeOnly(market))
+
+    if (!bridgeMarkets.length) {
+      return this.fetchFrom(this.url, from, to, timeframe, markets)
+    }
+
+    const apiMarkets = markets.filter(market => !this.isBridgeOnly(market))
+    const jobs: Promise<HistoricalResponse | Error>[] = []
+
+    if (apiMarkets.length) {
+      jobs.push(
+        this.fetchFrom(this.url, from, to, timeframe, apiMarkets).catch(
+          err => err
+        )
+      )
+    }
+
+    jobs.push(
+      this.fetchFrom(
+        BRIDGE_HISTORY_URL,
+        from,
+        to,
+        timeframe,
+        bridgeMarkets
+      ).catch(err => err)
+    )
+
+    return Promise.all(jobs).then(results => {
+      const good = results.filter(
+        result => !(result instanceof Error)
+      ) as HistoricalResponse[]
+
+      if (!good.length) {
+        throw results[0]
+      }
+
+      if (good.length === 1) {
+        return good[0]
+      }
+
+      const merged: HistoricalResponse = {
+        from: Math.min(...good.map(result => result.from)),
+        to: Math.max(...good.map(result => result.to)),
+        data: [].concat(...good.map(result => result.data)),
+        initialPrices: Object.assign({}, ...good.map(r => r.initialPrices))
+      }
+
+      merged.data.sort((a, b) => a.time - b.time)
+
+      return merged
+    })
+  }
+
+  fetchFrom(
+    base: string,
+    from: number,
+    to: number,
+    timeframe: number,
+    markets: string[]
+  ): Promise<HistoricalResponse> {
+    const url = this.getApiUrl(from, to, timeframe, markets, base)
 
     if (this.promisesOfData[url]) {
       return this.promisesOfData[url]

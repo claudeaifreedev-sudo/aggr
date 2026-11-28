@@ -87,17 +87,31 @@
         <span class="chart-position__tag">Isolée</span>
 
         <label
-          v-if="mouseMode"
           class="chart-position__field"
-          title="Distance par défaut du TP et du SL, en % de prix"
+          title="Distance du TP à l'entrée, en % de prix (ex. 2). Appliquée tout de suite à la position active et aux prochains placements"
         >
-          TP/SL
+          TP
           <input
             type="number"
             min="0.01"
             step="0.1"
-            :value="defaultPct"
-            @change="onDefaultPctChange"
+            :value="tpPct"
+            @change="onTargetPctChange('tp', $event)"
+            @keydown.stop
+          />
+          %
+        </label>
+        <label
+          class="chart-position__field"
+          title="Distance du SL à l'entrée, en % de prix (ex. 1). Appliquée tout de suite à la position active et aux prochains placements"
+        >
+          SL
+          <input
+            type="number"
+            min="0.01"
+            step="0.1"
+            :value="slPct"
+            @change="onTargetPctChange('sl', $event)"
             @keydown.stop
           />
           %
@@ -228,6 +242,14 @@
           :class="[line.dashed && '-dashed', line.dotted && '-dotted']"
           :style="{ top: line.y + 'px', color: line.color, opacity: line.opacity }"
         >
+          <div
+            v-if="line.spanTo !== undefined"
+            class="chart-position__span"
+            :style="{
+              top: Math.min(0, line.spanTo - line.y) + 'px',
+              height: Math.abs(line.spanTo - line.y) + 'px'
+            }"
+          ></div>
           <span
             class="chart-position__label"
             :style="{
@@ -386,6 +408,38 @@ interface Frame {
 const BRIDGE_URL = 'http://127.0.0.1:8787'
 const BRIDGE_TOKEN_KEY = 'aggr-bridge-token'
 
+/** stable quotes that aggr turns into « USD » (BTW-USDT-SWAP -> BTWUSD) */
+const BRIDGE_STABLES = ['FDUSD', 'USDT', 'USDC', 'BUSD', 'TUSD', 'USDD', 'USDE', 'UST', 'DAI', 'USD']
+
+/**
+ * pair as aggr names it on a chart (HYPEUSD, BTWUSD ...) : no exchange, no suffix.
+ * chart.mainIndex has this form, never « OKEX:BTW-USDT-SWAP », so two markets are compared with it.
+ */
+function bridgePairKey(market: string): string {
+  let text = String(market || '')
+    .replace(/^[^:]*:/, '')
+    .toUpperCase()
+    .trim()
+  const parts = text.split('-')
+
+  if (parts.length >= 2) {
+    let quote = parts[1].split('_')[0]
+    if (BRIDGE_STABLES.indexOf(quote) !== -1) {
+      quote = 'USD'
+    }
+    return parts[0] + quote
+  }
+
+  text = text.replace(/[^A-Z0-9]/g, '')
+  for (const quote of BRIDGE_STABLES) {
+    if (text.length > quote.length && text.endsWith(quote)) {
+      return text.slice(0, -quote.length) + 'USD'
+    }
+  }
+
+  return text
+}
+
 interface Position {
   id: number
   /** targets placed automatically follow the entry, targets placed by hand never move */
@@ -403,6 +457,8 @@ interface Position {
   ref?: string
   /** pending (order waiting) | open (position) | sim */
   status?: string
+  /** simulation only : the price reached the entry (nothing was sent to the exchange) */
+  simTaken?: boolean
 }
 
 interface Cursor {
@@ -435,6 +491,8 @@ interface RenderedLine {
   /** text color when it differs from the line color (TP green, SL red) */
   labelColor?: string
   dotted?: boolean
+  /** y of the other end of a shaded band (entry -> current price) */
+  spanTo?: number
   /** 1 = full, lower for the next positions */
   opacity: number
   /** x of the label (px, null = right aligned) : staggered when there are several positions */
@@ -468,7 +526,9 @@ export default class ChartPosition extends Vue {
   /** the amount input is the margin or the size (margin x leverage), like on OKX */
   amountMode: 'margin' | 'size' = 'margin'
   /** default TP / SL distance (% of price) in mouse mode */
-  defaultPct = 1
+  /** TP / SL distance from the entry, in % of price */
+  tpPct = 2
+  slPct = 1
 
   draft: Draft | null = null
   positions: Position[] = []
@@ -498,6 +558,8 @@ export default class ChartPosition extends Vue {
   private pullTimer = 0
   private pullAgain = false
   private lastWarn = 0
+  /** bridge orders (b-…) that replaced a position : never added again if the bridge still lists them */
+  private replacedRefs = new Set<string>()
   private readonly tag = Math.random().toString(36).slice(2, 8)
 
   cursor: Cursor = { inside: false, x: 0, y: 0, price: 0, last: 0 }
@@ -740,7 +802,9 @@ export default class ChartPosition extends Vue {
       this.balance = sanitizeMargin(saved.balance, 1000)
       this.mouseMode = saved.mouseMode === true
       this.amountMode = saved.amountMode === 'size' ? 'size' : 'margin'
-      this.defaultPct = sanitizeMargin(saved.defaultPct, 1)
+      // older versions stored one distance for both
+      this.tpPct = sanitizeMargin(saved.tpPct !== undefined ? saved.tpPct : saved.defaultPct, 2)
+      this.slPct = sanitizeMargin(saved.slPct !== undefined ? saved.slPct : saved.defaultPct, 1)
       this.autoSync = saved.autoSync === true
     } catch (error) {
       // storage unavailable : defaults
@@ -760,7 +824,8 @@ export default class ChartPosition extends Vue {
           balance: this.balance,
           mouseMode: this.mouseMode,
           amountMode: this.amountMode,
-          defaultPct: this.defaultPct,
+          tpPct: this.tpPct,
+          slPct: this.slPct,
           autoSync: this.autoSync
         })
       )
@@ -872,10 +937,44 @@ export default class ChartPosition extends Vue {
     this.saveSettings()
   }
 
-  onDefaultPctChange(event: Event) {
-    this.defaultPct = sanitizeMargin((event.target as HTMLInputElement).value, this.defaultPct)
-    ;(event.target as HTMLInputElement).value = String(this.defaultPct)
+  onTargetPctChange(kind: 'tp' | 'sl', event: Event) {
+    const input = event.target as HTMLInputElement
+    const value = sanitizeMargin(input.value, kind === 'tp' ? this.tpPct : this.slPct)
+
+    if (kind === 'tp') {
+      this.tpPct = value
+    } else {
+      this.slPct = value
+    }
+
+    input.value = String(value)
     this.saveSettings()
+    this.applyTargetPct(kind)
+  }
+
+  /** puts the active position's TP (or SL) at tpPct % (slPct %) from its entry */
+  applyTargetPct(kind: 'tp' | 'sl') {
+    const position = this.position
+
+    if (!position) {
+      return
+    }
+
+    const dir = position.side === 'buy' ? 1 : -1
+    const price =
+      kind === 'tp'
+        ? position.entry * (1 + (dir * this.tpPct) / 100)
+        : Math.max(position.entry * (1 - (dir * this.slPct) / 100), position.entry * 1e-9)
+
+    this.positions = this.positions.map(item => {
+      if (item.id !== position.id) {
+        return item
+      }
+
+      return kind === 'tp'
+        ? { ...item, tp: this.roundPrice(price), tpAuto: true }
+        : { ...item, sl: this.roundPrice(price), slAuto: true }
+    })
   }
 
   onCurrencyChange(event: Event) {
@@ -1309,14 +1408,13 @@ export default class ChartPosition extends Vue {
     this.armed = null
   }
 
-  /** default TP (in favour) and SL (against), defaultPct % of price away from the entry */
+  /** default TP (in favour, tpPct %) and SL (against, slPct %) of price away from the entry */
   defaultTargets(setup: PositionSetup) {
     const dir = setup.side === 'buy' ? 1 : -1
-    const move = this.defaultPct / 100
 
     return {
-      tp: setup.entry * (1 + dir * move),
-      sl: Math.max(setup.entry * (1 - dir * move), setup.entry * 1e-9)
+      tp: setup.entry * (1 + (dir * this.tpPct) / 100),
+      sl: Math.max(setup.entry * (1 - (dir * this.slPct) / 100), setup.entry * 1e-9)
     }
   }
 
@@ -1524,6 +1622,8 @@ export default class ChartPosition extends Vue {
       positions: this.payloadPositions(),
       last: chart ? +chart.getPrice() || 0 : 0,
       market: chart ? chart.mainIndex : '',
+      // real markets of the chart (OKEX:BTW-USDT-SWAP ...) : the bridge finds the exchange instrument there
+      markets: chart ? Object.keys(chart.marketsFilters || {}) : [],
       // deletions are only understood once the exchange state has been read
       sync: this.autoSync && this.pulled
     }
@@ -1693,15 +1793,22 @@ export default class ChartPosition extends Vue {
 
     const market = chart.mainIndex
     const last = +chart.getPrice() || 0
+    // the bridge says « OKEX:BTW-USDT-SWAP », the chart says « BTWUSD » : same pair
     const items: any[] = (data.items || []).filter(
-      (item: any) => item.market === market
+      (item: any) => bridgePairKey(item.market) === bridgePairKey(market)
     )
     const known = new Set<string>()
     let next = this.positions.slice()
     let changed = false
 
+    let replaced = false
+
     for (const remote of items) {
       known.add(remote.ref)
+
+      if (this.replacedRefs.has(remote.ref)) {
+        continue
+      }
 
       const index = next.findIndex(
         item =>
@@ -1720,6 +1827,29 @@ export default class ChartPosition extends Vue {
         status: remote.status
       }
 
+      // an order sent from the bridge modifies the active position (#1 ...), like a new entry
+      // does, unless « Nouveau » is checked ; a position tied to a real order is never replaced
+      if (index < 0 && remote.ref.startsWith('b-') && !this.addNew && !replaced) {
+        const target = next.find(item => item.id === this.activeId)
+
+        if (target && (!target.ref || target.ref.startsWith('b-'))) {
+          if (target.ref) {
+            this.replacedRefs.add(target.ref)
+          }
+
+          next[next.indexOf(target)] = {
+            ...target,
+            ...values,
+            currency: remote.currency || target.currency,
+            tpAuto: false,
+            slAuto: false
+          }
+          replaced = true
+          changed = true
+          continue
+        }
+      }
+
       if (index < 0) {
         next.push({
           id: ++this.seq,
@@ -1734,6 +1864,12 @@ export default class ChartPosition extends Vue {
       }
 
       const local = next[index]
+
+      if (local.status === 'pending' && values.status === 'open') {
+        this.showNotice(
+          `${values.side === 'buy' ? 'Achat pris' : 'Vente prise'} à ${this.fmtPrice(values.entry)}`
+        )
+      }
 
       if (
         local.side !== values.side ||
@@ -1861,6 +1997,30 @@ export default class ChartPosition extends Vue {
       this.clearAll()
     }
 
+    // simulation : a position is « taken » when the market price reaches its entry
+    const price = +chart.getPrice() || 0
+    if (this.enabled && price > 0) {
+      const reached = this.positions.filter(
+        item =>
+          !item.simTaken &&
+          item.status !== 'pending' &&
+          item.status !== 'open' &&
+          (item.side === 'buy' ? price <= item.entry : price >= item.entry)
+      )
+
+      if (reached.length) {
+        const ids = reached.map(item => item.id)
+        this.positions = this.positions.map(item =>
+          ids.indexOf(item.id) !== -1 ? { ...item, simTaken: true } : item
+        )
+        this.showNotice(
+          `${reached[0].side === 'buy' ? 'Achat pris' : 'Vente prise'} à ${this.fmtPrice(
+            reached[0].entry
+          )} · SIMULATION (OKX non contacté)`
+        )
+      }
+    }
+
     const lines: RenderedLine[] = []
     if (this.enabled) {
       const several = this.positions.length > 1
@@ -1878,9 +2038,12 @@ export default class ChartPosition extends Vue {
           dashed: boolean,
           label: string,
           labelColor?: string,
-          dotted?: boolean
+          dotted?: boolean,
+          spanFrom?: number,
+          alignRight?: boolean
         ) => {
           const y = api.priceToCoordinate(price) as number | null
+          const y2 = spanFrom ? (api.priceToCoordinate(spanFrom) as number | null) : null
 
           if (y !== null && typeof y !== 'undefined') {
             lines.push({
@@ -1889,10 +2052,11 @@ export default class ChartPosition extends Vue {
               color,
               dashed,
               dotted,
+              spanTo: y2 !== null && typeof y2 !== 'undefined' ? y2 : undefined,
               label,
               labelColor,
               opacity,
-              labelLeft
+              labelLeft: alignRight ? null : labelLeft
             })
           }
         }
@@ -1900,17 +2064,48 @@ export default class ChartPosition extends Vue {
         const key = String(position.id)
         const tag = several ? `#${index + 1} ` : ''
 
+        // real : an order of the exchange account (status comes from the connector, Auto mode)
+        // simulation : taken as soon as the market price reaches the entry, the exchange is never contacted
+        const real = position.status === 'pending' || position.status === 'open'
+        const taken = real ? position.status === 'open' : !!position.simTaken
+        const simTag = real ? '' : ' · SIM'
+        const state = taken
+          ? (position.side === 'buy' ? '✔ ACHAT PRIS' : '✔ VENTE PRISE') + simTag + ' · '
+          : real
+          ? '⏳ EN ATTENTE · '
+          : '⏳ EN ATTENTE · SIM · '
+
         add(
           key + ':entry',
           position.entry,
           entryColor,
           false,
-          `${tag}${this.sideLabel(position.side)} ×${position.leverage} · ${this.fmtPrice(
+          `${tag}${state}${this.sideLabel(position.side)} ×${position.leverage} · ${this.fmtPrice(
             position.entry
           )} · ${this.fmtNumber(position.margin)} ${position.currency} · ${this.fmtQty(
             (position.margin * position.leverage) / position.entry
           )} ${this.baseSymbol}`
         )
+
+        // taken position : line at the current price + band back to the entry, green in gain, red in loss
+        const now = +chart.getPrice() || 0
+        if (taken && now > 0) {
+          const live = evaluate(setup, now)
+
+          add(
+            key + ':pnl',
+            now,
+            live.pnl >= 0 ? COLORS.takeProfit : COLORS.stopLoss,
+            false,
+            `${tag}${live.pnl >= 0 ? 'GAIN' : 'PERTE'}${simTag} ${this.fmtMoney(live.pnl)} ${
+              position.currency
+            } (${this.fmtPct(live.roe)} marge · ${this.fmtPct(live.pricePct)} prix)`,
+            undefined,
+            false,
+            position.entry,
+            true
+          )
+        }
 
         const liquidation = liquidationPrice(setup)
         const dangerPrice =
@@ -1946,7 +2141,8 @@ export default class ChartPosition extends Vue {
             )} prix) · ${this.fmtMoney(result.pnl)} ${position.currency} (${this.fmtPct(
               result.roe
             )} marge, ×${position.leverage})`,
-            COLORS.takeProfit
+            COLORS.takeProfit,
+            true
           )
         }
 
@@ -1963,7 +2159,8 @@ export default class ChartPosition extends Vue {
             )} prix) · ${this.fmtMoney(result.pnl)} ${position.currency} (${this.fmtPct(
               result.roe
             )} marge, ×${position.leverage})`,
-            COLORS.stopLoss
+            COLORS.stopLoss,
+            true
           )
         }
       }
@@ -2300,6 +2497,30 @@ export default class ChartPosition extends Vue {
     &.-dashed {
       border-top-style: dashed;
     }
+
+    /* TP / SL : widely spaced dashes in the position color */
+    &.-dotted {
+      border-top: 0;
+      height: 2px;
+      margin-top: -1px;
+      background: repeating-linear-gradient(
+        90deg,
+        currentColor 0,
+        currentColor 12px,
+        transparent 12px,
+        transparent 22px
+      );
+    }
+  }
+
+  /* gain / loss band between the entry and the current price */
+  &__span {
+    position: absolute;
+    left: 0;
+    right: 0;
+    background: currentColor;
+    opacity: 0.13;
+    pointer-events: none;
   }
 
   &__label {

@@ -158,6 +158,15 @@
           ✕
         </button>
         <button
+          v-if="position"
+          type="button"
+          class="chart-position__btn"
+          title="Clôturer au marché la position active : le gain ou la perte est ajouté tout de suite au Dispo (une position pas encore prise est simplement annulée)"
+          @click="closeAtMarket()"
+        >
+          Marché
+        </button>
+        <button
           v-if="positions.length > 1"
           type="button"
           class="chart-position__btn"
@@ -239,17 +248,9 @@
           v-for="line in lines"
           :key="line.key"
           class="chart-position__line"
-          :class="[line.dashed && '-dashed', line.dotted && '-dotted']"
+          :class="[line.dashed && '-dashed', line.dotted && '-dotted', line.bare && '-bare']"
           :style="{ top: line.y + 'px', color: line.color, opacity: line.opacity }"
         >
-          <div
-            v-if="line.spanTo !== undefined"
-            class="chart-position__span"
-            :style="{
-              top: Math.min(0, line.spanTo - line.y) + 'px',
-              height: Math.abs(line.spanTo - line.y) + 'px'
-            }"
-          ></div>
           <span
             class="chart-position__label"
             :style="{
@@ -359,13 +360,16 @@ import {
  * Mouse gestures (everything that could conflict with the chart is here,
  * so it is easy to change)
  *
- * - double click (left)  : place / move the entry (or the armed TP / SL)
+ * - double click (left)  : place / move the entry (or the armed TP / SL). A position already TAKEN is never
+ *                          replaced : the double click creates a new # instead
+ * - triple click (left)  : close the active position at market (gain / loss goes to the available balance)
+ * - wheel click (middle) : take a position at market, right now
+ * - side buttons 3 / 4   : move the TP or SL nearest to the mouse to the mouse price
  * - T / S keys           : arm a take profit / a stop loss
  * - Escape               : disarm, then cancel the position
  * - right click is NOT used : aggr already uses it for price alerts
  */
 const GESTURES = {
-  place: 'dblclick',
   armTakeProfitKey: 't',
   armStopLossKey: 's',
   cancelKey: 'escape'
@@ -491,8 +495,8 @@ interface RenderedLine {
   /** text color when it differs from the line color (TP green, SL red) */
   labelColor?: string
   dotted?: boolean
-  /** y of the other end of a shaded band (entry -> current price) */
-  spanTo?: number
+  /** no line, label only */
+  bare?: boolean
   /** 1 = full, lower for the next positions */
   opacity: number
   /** x of the label (px, null = right aligned) : staggered when there are several positions */
@@ -558,7 +562,14 @@ export default class ChartPosition extends Vue {
   private pullTimer = 0
   private pullAgain = false
   private lastWarn = 0
-  /** bridge orders (b-…) that replaced a position : never added again if the bridge still lists them */
+  private placeTimer = 0
+  private simTimer: number
+  private simBarTime: any = null
+  private simBarHigh = 0
+  private simBarLow = 0
+  private liveSentAt = 0
+  private liveSentPrice = 0
+  /** simulated positions closed here (TP / SL / liquidation) : never added again if the bridge still lists them */
   private replacedRefs = new Set<string>()
   private readonly tag = Math.random().toString(36).slice(2, 8)
 
@@ -584,6 +595,12 @@ export default class ChartPosition extends Vue {
     this.raf = requestAnimationFrame(this.tick)
     window.addEventListener('keydown', this.onKeyDown)
 
+    // the simulation must keep running when this tab is hidden (requestAnimationFrame stops, timers do not)
+    this.simTimer = window.setInterval(() => {
+      this.simCheck()
+      this.pushLive()
+    }, 1000)
+
     // the connector tells us when something happens : no polling
     if (this.readToken()) {
       this.openStream()
@@ -596,6 +613,8 @@ export default class ChartPosition extends Vue {
 
   beforeDestroy() {
     cancelAnimationFrame(this.raf)
+    window.clearInterval(this.simTimer)
+    window.clearTimeout(this.placeTimer)
     window.removeEventListener('keydown', this.onKeyDown)
     window.clearTimeout(this.noticeTimeout)
     window.clearTimeout(this.syncTimeout)
@@ -605,14 +624,20 @@ export default class ChartPosition extends Vue {
     this.unbind()
   }
 
+  @Watch('balance')
+  onBalanceChanged() {
+    this.onPositionsChanged()
+  }
+
   @Watch('positions', { deep: true })
   onPositionsChanged() {
-    if (!this.autoSync) {
+    // the bridge always mirrors the positions (no click needed) ; « Auto » only lets it trade them
+    if (!this.autoSync && !this.linked) {
       return
     }
 
     // changes that come from the exchange (applyRemote) are never sent back
-    const sig = this.signature()
+    const sig = this.payloadSignature()
     if (sig === this.lastSig) {
       return
     }
@@ -623,12 +648,16 @@ export default class ChartPosition extends Vue {
       return
     }
 
-    // debounced : dragging a TP / SL line sends only the final value
+    this.pushSoon()
+  }
+
+  /** debounced : dragging a TP / SL line sends only the final value */
+  pushSoon() {
     window.clearTimeout(this.syncTimeout)
     this.syncTimeout = window.setTimeout(() => {
       this.syncTimeout = 0
       this.sendToBridge(false, true)
-    }, 400)
+    }, 200)
   }
 
   /** stable identifier of a position for the connector (the #n number changes when one is deleted) */
@@ -641,6 +670,13 @@ export default class ChartPosition extends Vue {
       id: index + 1,
       key: this.keyOf(item),
       ref: item.ref || undefined,
+      // what the bridge shows in its tabs : real order (pending / open) or simulation (waiting / taken)
+      state:
+        item.status === 'pending' || item.status === 'open'
+          ? item.status
+          : item.simTaken
+          ? 'sim-taken'
+          : 'sim-waiting',
       market: item.market,
       side: item.side,
       leverage: item.leverage,
@@ -652,8 +688,11 @@ export default class ChartPosition extends Vue {
     }))
   }
 
-  signature(): string {
-    return JSON.stringify(this.payloadPositions().map(item => ({ ...item, id: 0 })))
+  payloadSignature(): string {
+    return JSON.stringify([
+      this.payloadPositions().map(item => ({ ...item, id: 0 })),
+      this.balance
+    ])
   }
 
   toggleAutoSync(event?: Event) {
@@ -1220,7 +1259,7 @@ export default class ChartPosition extends Vue {
       rows.push({
         text: this.mouseMode
           ? 'Double-clic : ouvrir le menu ici'
-          : 'Double-clic : placer l’ordre ici',
+          : 'Double-clic : placer l’ordre ici · 3 clics : clôturer · molette : au marché',
         cls: '-hint'
       })
 
@@ -1285,6 +1324,8 @@ export default class ChartPosition extends Vue {
     rows.push({
       text: this.mouseMode
         ? 'Double-clic : menu (TP / SL / nouvel ordre)'
+        : this.position && this.position.simTaken
+        ? 'Double-clic : nouvel ordre ici · 3 clics : clôturer au marché'
         : 'Double-clic : déplacer l’entrée ici',
       cls: '-hint'
     })
@@ -1357,8 +1398,13 @@ export default class ChartPosition extends Vue {
    */
   placeEntry(price: number, side: PositionSide = this.side, withTargets = false) {
     const chart = this.getChart()
-    // replaced position (none when "Nouveau" is checked)
-    const previous = this.addNew ? null : this.position
+    // replaced position : none when "Nouveau" is checked, and never a position already TAKEN
+    // (or tied to a real order) : a new # is created instead
+    const active = this.position
+    const locked =
+      !!active &&
+      (!!active.simTaken || active.status === 'pending' || active.status === 'open')
+    const previous = this.addNew || locked ? null : active
     const position: Position = {
       id: previous ? previous.id : ++this.seq,
       tpAuto: false,
@@ -1533,11 +1579,262 @@ export default class ChartPosition extends Vue {
     this.draft = null
   }
 
+  /** closes the active simulated position at the market price : gain / loss goes to the available balance at once */
+  closeAtMarket(target?: Position) {
+    const item = target || this.position
+
+    if (!item) {
+      return
+    }
+
+    if (item.status === 'pending' || item.status === 'open') {
+      this.showNotice('Position liée à un ordre réel : fermez-la dans aggr-bridge (Positions & ordres)')
+      return
+    }
+
+    const chart = this.getChart()
+    const price = chart ? +chart.getPrice() || 0 : 0
+
+    this.removeSim(item, item.simTaken ? price : 0)
+  }
+
+  /** removes a simulated position ; with an exit price the gain / loss is realised in the available balance */
+  removeSim(item: Position, exit: number) {
+    let pnl = 0
+
+    if (exit) {
+      pnl = evaluate(this.setupOf(item), exit).pnl
+      this.balance = Math.round((this.balance + pnl) * 100) / 100
+      this.saveSettings()
+    }
+
+    if (item.ref) {
+      this.replacedRefs.add(item.ref)
+    }
+
+    this.positions = this.positions.filter(other => other.id !== item.id)
+
+    if (this.activeId === item.id) {
+      this.activeId = this.positions.length
+        ? this.positions[this.positions.length - 1].id
+        : 0
+    }
+
+    this.armed = null
+    this.draft = null
+    this.showNotice(
+      exit
+        ? `Clôturé au marché · SIM ${this.fmtMoney(pnl)} ${item.currency} · Dispo ${this.fmtNumber(this.balance)}`
+        : 'Position supprimée'
+    )
+  }
+
+  /** orders from the bridge (delete / close at market a simulated position) */
+  runCommands(commands: any[]) {
+    for (const command of commands) {
+      const item = this.positions.find(
+        other =>
+          (!!command.ref && other.ref === command.ref) ||
+          (!!command.key && this.keyOf(other) === command.key)
+      )
+
+      if (!item || item.status === 'pending' || item.status === 'open') {
+        continue
+      }
+
+      const chart = this.getChart()
+      const price = chart ? +chart.getPrice() || 0 : 0
+
+      this.removeSim(item, command.op === 'close' && item.simTaken ? price : 0)
+    }
+  }
+
   clearAll() {
     this.positions = []
     this.activeId = 0
     this.armed = null
     this.draft = null
+  }
+
+  /**
+   * Simulation engine : a position is « taken » when the market reaches its entry, and closed when it reaches its
+   * TP / SL / liquidation (available balance updated). It looks at the HIGH and LOW printed since the previous check,
+   * not only at the last price : a wick can come and go between two frames, or while this tab is hidden.
+   */
+  simCheck() {
+    const chart = this.getChart()
+
+    if (!chart) {
+      return
+    }
+
+    const price = +chart.getPrice() || 0
+
+    if (!price) {
+      return
+    }
+
+    // extremes since the previous check (kept up to date even with no position, so a stale high never counts)
+    let hi = price
+    let lo = price
+    const bar =
+      chart.activeRenderer &&
+      chart.activeRenderer.series &&
+      chart.activeRenderer.series.price
+
+    if (bar && +bar.high > 0 && +bar.low > 0) {
+      if (bar.time !== this.simBarTime) {
+        hi = Math.max(price, +bar.high)
+        lo = Math.min(price, +bar.low)
+      } else {
+        if (+bar.high > this.simBarHigh) {
+          hi = Math.max(hi, +bar.high)
+        }
+        if (+bar.low < this.simBarLow) {
+          lo = Math.min(lo, +bar.low)
+        }
+      }
+
+      this.simBarTime = bar.time
+      this.simBarHigh = +bar.high
+      this.simBarLow = +bar.low
+    }
+
+    if (!this.enabled || !this.positions.length) {
+      return
+    }
+
+    // 1. taken : the price reached the entry (nothing is sent to the exchange)
+    const reached = this.positions.filter(
+      item =>
+        !item.simTaken &&
+        item.status !== 'pending' &&
+        item.status !== 'open' &&
+        (item.side === 'buy' ? lo <= item.entry : hi >= item.entry)
+    )
+    const justTaken = reached.map(item => item.id)
+
+    if (reached.length) {
+      this.positions = this.positions.map(item =>
+        justTaken.indexOf(item.id) !== -1 ? { ...item, simTaken: true } : item
+      )
+      this.showNotice(
+        `${reached[0].side === 'buy' ? 'Achat pris' : 'Vente prise'} à ${this.fmtPrice(
+          reached[0].entry
+        )} · SIMULATION (OKX non contacté)`
+      )
+    }
+
+    // 2. closed : TP / SL / liquidation reached (stop first when both were touched in the same interval)
+    const closures: { item: Position; kind: string; pnl: number }[] = []
+
+    for (const item of this.positions) {
+      if (item.status === 'pending' || item.status === 'open' || !item.simTaken) {
+        continue
+      }
+
+      // just taken in this very check : only the last price counts, the order of the wicks is unknown
+      const fresh = justTaken.indexOf(item.id) !== -1
+      const high = fresh ? price : hi
+      const low = fresh ? price : lo
+      const worst = item.side === 'buy' ? low : high
+      const best = item.side === 'buy' ? high : low
+      const dir = item.side === 'buy' ? 1 : -1
+      const setup = this.setupOf(item)
+      const liquidation = liquidationPrice(setup)
+
+      if (item.sl && dir * (worst - item.sl) <= 0) {
+        closures.push({ item, kind: 'SL', pnl: evaluate(setup, item.sl).pnl })
+      } else if (liquidation && dir * (worst - liquidation) <= 0) {
+        closures.push({ item, kind: 'LIQ', pnl: -item.margin })
+      } else if (item.tp && dir * (best - item.tp) >= 0) {
+        closures.push({ item, kind: 'TP', pnl: evaluate(setup, item.tp).pnl })
+      }
+    }
+
+    if (!closures.length) {
+      return
+    }
+
+    const gone = closures.map(closure => closure.item.id)
+    let total = 0
+
+    for (const closure of closures) {
+      total += closure.pnl
+
+      if (closure.item.ref) {
+        this.replacedRefs.add(closure.item.ref)
+      }
+    }
+
+    this.balance = Math.round((this.balance + total) * 100) / 100
+    this.positions = this.positions.filter(item => gone.indexOf(item.id) === -1)
+
+    if (gone.indexOf(this.activeId) !== -1) {
+      this.activeId = this.positions.length
+        ? this.positions[this.positions.length - 1].id
+        : 0
+    }
+
+    this.saveSettings()
+    this.showNotice(
+      closures
+        .map(
+          closure =>
+            `${
+              closure.kind === 'TP'
+                ? 'TP atteint'
+                : closure.kind === 'SL'
+                ? 'SL atteint'
+                : 'Liquidation'
+            } · SIM ${this.fmtMoney(closure.pnl)} ${closure.item.currency}`
+        )
+        .join(' · ') + ` · Dispo ${this.fmtNumber(this.balance)}`
+    )
+  }
+
+  /** gain / loss of a taken position at the current price (sent to the bridge table) */
+  livePnl(item: Position, price: number) {
+    const taken =
+      item.status === 'open' ||
+      (item.status !== 'pending' && !!item.simTaken)
+
+    if (!taken || !price) {
+      return {}
+    }
+
+    const live = evaluate(this.setupOf(item), price)
+
+    return {
+      pnl: Math.round(live.pnl * 10000) / 10000,
+      roe: Math.round(live.roe * 100) / 100
+    }
+  }
+
+  /** every second : the bridge table shows the gain / loss in real time (never triggers trading) */
+  pushLive() {
+    const chart = this.getChart()
+
+    if (
+      !this.linked ||
+      !this.pulled ||
+      this.pushing ||
+      this.syncTimeout ||
+      !chart ||
+      !this.positions.some(item => item.status === 'open' || item.simTaken)
+    ) {
+      return
+    }
+
+    const price = +chart.getPrice() || 0
+
+    if (!price || (price === this.liveSentPrice && Date.now() - this.liveSentAt < 10000)) {
+      return
+    }
+
+    this.liveSentPrice = price
+    this.liveSentAt = Date.now()
+    this.sendToBridge(false, true, true)
   }
 
   readToken(): string {
@@ -1574,7 +1871,7 @@ export default class ChartPosition extends Vue {
    * its Trader tab, and in Auto mode the real state of the exchange account).
    * silent = automatic push (Auto) : no prompt.
    */
-  async sendToBridge(retry: any = true, silent = false) {
+  async sendToBridge(retry: any = true, silent = false, live = false) {
     const chart = this.getChart()
 
     // nothing to send : connect (the token is asked once) and read what the bridge holds
@@ -1618,14 +1915,25 @@ export default class ChartPosition extends Vue {
       }
     }
 
+    const last = chart ? +chart.getPrice() || 0 : 0
     const payload = {
-      positions: this.payloadPositions(),
-      last: chart ? +chart.getPrice() || 0 : 0,
+      positions: this.payloadPositions().map((item, index) => ({
+        ...item,
+        ...this.livePnl(this.positions[index], last)
+      })),
+      last,
+      // only the gain / loss changed : the bridge refreshes its table and does not run its trading sync
+      live,
       market: chart ? chart.mainIndex : '',
       // real markets of the chart (OKEX:BTW-USDT-SWAP ...) : the bridge finds the exchange instrument there
       markets: chart ? Object.keys(chart.marketsFilters || {}) : [],
-      // deletions are only understood once the exchange state has been read
-      sync: this.autoSync && this.pulled
+      // deletions are only understood once the bridge state has been read
+      sync: this.pulled,
+      // the account only trades when « Auto » is checked here AND enabled in the bridge settings
+      trade: this.autoSync,
+      // simulated available balance (moves when a TP / SL is reached)
+      balance: this.balance,
+      balanceCcy: this.currency
     }
 
     this.pushing = true
@@ -1728,7 +2036,7 @@ export default class ChartPosition extends Vue {
       const busy =
         this.pushing ||
         !!this.syncTimeout ||
-        (!manual && Date.now() - this.lastChange < 2500)
+        (!manual && Date.now() - this.lastChange < 600)
 
       if (manual) {
         this.showNotice(
@@ -1744,12 +2052,15 @@ export default class ChartPosition extends Vue {
       }
 
       if (!busy) {
+        this.runCommands(data.commands || [])
         this.applyRemote(data)
 
-        // the exchange state is known : local changes may now be pushed
-        // (a connector error leaves it unknown : nothing is pushed)
-        if (this.autoSync && data.autoSync && !data.error) {
+        // the bridge state is known : local changes may now be pushed. The mirror never depends on
+        // the account : « Auto » (trade) with no account / a connector error only means nothing gets traded
+        if (!this.pulled) {
           this.pulled = true
+          // publish what is already drawn, so the bridge shows #1, #2 ... at once
+          this.pushSoon()
         }
       }
 
@@ -1801,8 +2112,6 @@ export default class ChartPosition extends Vue {
     let next = this.positions.slice()
     let changed = false
 
-    let replaced = false
-
     for (const remote of items) {
       known.add(remote.ref)
 
@@ -1825,29 +2134,6 @@ export default class ChartPosition extends Vue {
         sl: remote.sl > 0 ? remote.sl : null,
         ref: remote.ref,
         status: remote.status
-      }
-
-      // an order sent from the bridge modifies the active position (#1 ...), like a new entry
-      // does, unless « Nouveau » is checked ; a position tied to a real order is never replaced
-      if (index < 0 && remote.ref.startsWith('b-') && !this.addNew && !replaced) {
-        const target = next.find(item => item.id === this.activeId)
-
-        if (target && (!target.ref || target.ref.startsWith('b-'))) {
-          if (target.ref) {
-            this.replacedRefs.add(target.ref)
-          }
-
-          next[next.indexOf(target)] = {
-            ...target,
-            ...values,
-            currency: remote.currency || target.currency,
-            tpAuto: false,
-            slAuto: false
-          }
-          replaced = true
-          changed = true
-          continue
-        }
       }
 
       if (index < 0) {
@@ -1913,7 +2199,7 @@ export default class ChartPosition extends Vue {
     }
 
     // what comes from the connector is not a local change : never sent back
-    this.lastSig = this.signature()
+    this.lastSig = this.payloadSignature()
   }
 
   onActiveChange(event: Event) {
@@ -1997,29 +2283,8 @@ export default class ChartPosition extends Vue {
       this.clearAll()
     }
 
-    // simulation : a position is « taken » when the market price reaches its entry
-    const price = +chart.getPrice() || 0
-    if (this.enabled && price > 0) {
-      const reached = this.positions.filter(
-        item =>
-          !item.simTaken &&
-          item.status !== 'pending' &&
-          item.status !== 'open' &&
-          (item.side === 'buy' ? price <= item.entry : price >= item.entry)
-      )
-
-      if (reached.length) {
-        const ids = reached.map(item => item.id)
-        this.positions = this.positions.map(item =>
-          ids.indexOf(item.id) !== -1 ? { ...item, simTaken: true } : item
-        )
-        this.showNotice(
-          `${reached[0].side === 'buy' ? 'Achat pris' : 'Vente prise'} à ${this.fmtPrice(
-            reached[0].entry
-          )} · SIMULATION (OKX non contacté)`
-        )
-      }
-    }
+    // also runs on a timer (see simCheck) : a hidden tab stops requestAnimationFrame
+    this.simCheck()
 
     const lines: RenderedLine[] = []
     if (this.enabled) {
@@ -2039,11 +2304,10 @@ export default class ChartPosition extends Vue {
           label: string,
           labelColor?: string,
           dotted?: boolean,
-          spanFrom?: number,
+          bare?: boolean,
           alignRight?: boolean
         ) => {
           const y = api.priceToCoordinate(price) as number | null
-          const y2 = spanFrom ? (api.priceToCoordinate(spanFrom) as number | null) : null
 
           if (y !== null && typeof y !== 'undefined') {
             lines.push({
@@ -2052,7 +2316,7 @@ export default class ChartPosition extends Vue {
               color,
               dashed,
               dotted,
-              spanTo: y2 !== null && typeof y2 !== 'undefined' ? y2 : undefined,
+              bare,
               label,
               labelColor,
               opacity,
@@ -2087,22 +2351,20 @@ export default class ChartPosition extends Vue {
           )} ${this.baseSymbol}`
         )
 
-        // taken position : line at the current price + band back to the entry, green in gain, red in loss
+        // taken position : only a small figure next to it, « #3 SIM +2,5 » (no line, no coloured band)
         const now = +chart.getPrice() || 0
         if (taken && now > 0) {
           const live = evaluate(setup, now)
 
           add(
             key + ':pnl',
-            now,
+            position.entry,
             live.pnl >= 0 ? COLORS.takeProfit : COLORS.stopLoss,
             false,
-            `${tag}${live.pnl >= 0 ? 'GAIN' : 'PERTE'}${simTag} ${this.fmtMoney(live.pnl)} ${
-              position.currency
-            } (${this.fmtPct(live.roe)} marge · ${this.fmtPct(live.pricePct)} prix)`,
+            `${tag}${real ? '' : 'SIM '}${this.fmtMoney(live.pnl)}`,
             undefined,
             false,
-            position.entry,
+            true,
             true
           )
         }
@@ -2214,7 +2476,11 @@ export default class ChartPosition extends Vue {
     this.boundEl = element
     element.addEventListener('mousemove', this.onMouseMove, true)
     element.addEventListener('mouseleave', this.onMouseLeave, true)
-    element.addEventListener(GESTURES.place, this.onPlace, true)
+    element.addEventListener('click', this.onClickCount, true)
+    element.addEventListener('dblclick', this.onDoubleClick, true)
+    element.addEventListener('mousedown', this.onMouseDown, true)
+    element.addEventListener('mouseup', this.onMouseUp, true)
+    element.addEventListener('auxclick', this.onMouseUp, true)
   }
 
   unbind() {
@@ -2224,7 +2490,11 @@ export default class ChartPosition extends Vue {
 
     this.boundEl.removeEventListener('mousemove', this.onMouseMove, true)
     this.boundEl.removeEventListener('mouseleave', this.onMouseLeave, true)
-    this.boundEl.removeEventListener(GESTURES.place, this.onPlace, true)
+    this.boundEl.removeEventListener('click', this.onClickCount, true)
+    this.boundEl.removeEventListener('dblclick', this.onDoubleClick, true)
+    this.boundEl.removeEventListener('mousedown', this.onMouseDown, true)
+    this.boundEl.removeEventListener('mouseup', this.onMouseUp, true)
+    this.boundEl.removeEventListener('auxclick', this.onMouseUp, true)
     this.boundEl = null
   }
 
@@ -2271,8 +2541,40 @@ export default class ChartPosition extends Vue {
     this.cursor = { ...this.cursor, inside: false }
   }
 
-  onPlace(event: MouseEvent) {
-    if (!this.enabled || this.disabled) {
+  /** true when the event comes from the toolbar or the menu, not from the plot */
+  isOverUi(event: MouseEvent): boolean {
+    const target = event.target as HTMLElement
+
+    return !!(
+      target &&
+      target.closest &&
+      target.closest('.chart-position__bar, .chart-position__panel')
+    )
+  }
+
+  /** a double click selects text : not wanted here */
+  onDoubleClick(event: MouseEvent) {
+    if (!this.enabled || this.disabled || this.isOverUi(event)) {
+      return
+    }
+
+    const cursor = this.readPointer(event)
+
+    if (cursor && cursor.inside) {
+      event.preventDefault()
+
+      if (window.getSelection) {
+        window.getSelection().removeAllRanges()
+      }
+    }
+  }
+
+  /**
+   * double click = place (after a short wait, to tell it from a triple click),
+   * triple click = close the active position at market
+   */
+  onClickCount(event: MouseEvent) {
+    if (!this.enabled || this.disabled || event.button !== 0 || this.isOverUi(event)) {
       return
     }
 
@@ -2282,11 +2584,23 @@ export default class ChartPosition extends Vue {
       return
     }
 
-    // a double click selects text : not wanted here
-    event.preventDefault()
+    if (event.detail === 2) {
+      window.clearTimeout(this.placeTimer)
+      this.placeTimer = window.setTimeout(() => {
+        this.placeTimer = 0
+        this.doPlace(cursor)
+      }, 400)
+    } else if (event.detail === 3) {
+      window.clearTimeout(this.placeTimer)
+      this.placeTimer = 0
+      event.preventDefault()
+      this.closeAtMarket()
+    }
+  }
 
-    if (window.getSelection) {
-      window.getSelection().removeAllRanges()
+  doPlace(cursor: Cursor) {
+    if (!this.enabled || this.disabled) {
+      return
     }
 
     if (this.mouseMode) {
@@ -2296,6 +2610,101 @@ export default class ChartPosition extends Vue {
     } else {
       this.placeEntry(cursor.price)
     }
+  }
+
+  /** wheel click = take at market ; side buttons 3 / 4 = move the nearest TP / SL to the mouse */
+  onMouseDown(event: MouseEvent) {
+    if (
+      !this.enabled ||
+      this.disabled ||
+      this.isOverUi(event) ||
+      (event.button !== 1 && event.button !== 3 && event.button !== 4)
+    ) {
+      return
+    }
+
+    const cursor = this.readPointer(event)
+
+    if (!cursor || !cursor.inside) {
+      return
+    }
+
+    // no auto-scroll on the wheel click, no browser « back » on the side buttons
+    event.preventDefault()
+    event.stopPropagation()
+
+    if (event.button === 1) {
+      this.takeAtMarket()
+    } else {
+      this.moveNearestTarget(cursor)
+    }
+  }
+
+  /** the browser navigates on mouse up : block it for the buttons used above */
+  onMouseUp(event: MouseEvent) {
+    if (
+      !this.enabled ||
+      this.disabled ||
+      this.isOverUi(event) ||
+      (event.button !== 1 && event.button !== 3 && event.button !== 4)
+    ) {
+      return
+    }
+
+    const cursor = this.readPointer(event)
+
+    if (cursor && cursor.inside) {
+      event.preventDefault()
+      event.stopPropagation()
+    }
+  }
+
+  /** new position at the current market price : it is taken at once */
+  takeAtMarket() {
+    const chart = this.getChart()
+    const price = chart ? +chart.getPrice() || 0 : 0
+
+    if (!price) {
+      return
+    }
+
+    this.placeEntry(price, this.side, this.mouseMode)
+  }
+
+  /** moves the TP or SL (of any position) that is nearest to the mouse, to the mouse price */
+  moveNearestTarget(cursor: Cursor) {
+    const chart = this.getChart()
+    const api = chart && chart.getPriceApi()
+
+    if (!api) {
+      return
+    }
+
+    let best: { id: number; kind: 'tp' | 'sl'; distance: number } | null = null
+
+    for (const item of this.positions) {
+      for (const kind of ['tp', 'sl'] as ('tp' | 'sl')[]) {
+        const value = item[kind]
+        const y = value ? (api.priceToCoordinate(value) as number | null) : null
+
+        if (y === null || typeof y === 'undefined') {
+          continue
+        }
+
+        const distance = Math.abs(y - cursor.y)
+
+        if (!best || distance < best.distance) {
+          best = { id: item.id, kind, distance }
+        }
+      }
+    }
+
+    if (!best) {
+      this.showNotice('Aucun TP / SL à déplacer')
+      return
+    }
+
+    this.placeTarget(best.kind, cursor.price, best.id)
   }
 
   onKeyDown(event: KeyboardEvent) {
@@ -2513,14 +2922,10 @@ export default class ChartPosition extends Vue {
     }
   }
 
-  /* gain / loss band between the entry and the current price */
-  &__span {
-    position: absolute;
-    left: 0;
-    right: 0;
-    background: currentColor;
-    opacity: 0.13;
-    pointer-events: none;
+  /* label only (small gain / loss figure next to a position) */
+  &__line.-bare {
+    border-top: 0;
+    background: none;
   }
 
   &__label {

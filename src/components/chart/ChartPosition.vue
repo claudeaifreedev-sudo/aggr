@@ -13,7 +13,16 @@
         Sim
       </button>
 
-      <template v-if="enabled">
+      <label
+        v-if="enabled"
+        class="chart-position__field"
+        title="Masquer tout le simulateur (bandeau, lignes, étiquettes, menu). Il continue de tourner : décochez pour tout réafficher"
+      >
+        <input type="checkbox" :checked="hideAll" @change="onHideAllChange" />
+        Masquer
+      </label>
+
+      <template v-if="enabled && !hideAll">
         <label
           class="chart-position__field"
           title="Tout à la souris : double-clic = menu Achat / Vente / TP / SL près du curseur"
@@ -200,7 +209,7 @@
       </template>
       </div>
 
-      <div v-if="enabled" class="chart-position__barrow">
+      <div v-if="enabled && !hideAll" class="chart-position__barrow">
         <label class="chart-position__field" title="Solde simulé disponible">
           Dispo
           <input
@@ -243,7 +252,7 @@
 
     <!-- plot area : lines + tooltip -->
     <div class="chart-position__plot" :style="plotStyle">
-      <template v-if="enabled && !disabled">
+      <template v-if="enabled && !disabled && !hideAll">
         <div
           v-for="line in lines"
           :key="line.key"
@@ -264,7 +273,7 @@
       </template>
 
       <div
-        v-if="draft && enabled && !disabled"
+        v-if="draft && enabled && !disabled && !hideAll"
         class="chart-position__panel"
         :style="panelStyle"
         @mousedown.stop
@@ -519,6 +528,8 @@ export default class ChartPosition extends Vue {
   @Prop({ type: Boolean, default: false }) disabled!: boolean
 
   enabled = true
+  /** everything hidden (bar, lines, labels, menu) : the simulation keeps running */
+  hideAll = false
   side: PositionSide = 'buy'
   leverage = 10
   margin = 100
@@ -834,6 +845,7 @@ export default class ChartPosition extends Vue {
       }
 
       this.enabled = saved.enabled !== false
+      this.hideAll = saved.hideAll === true
       this.side = saved.side === 'sell' ? 'sell' : 'buy'
       this.leverage = sanitizeLeverage(saved.leverage, 10)
       this.margin = sanitizeMargin(saved.margin, 100)
@@ -856,6 +868,7 @@ export default class ChartPosition extends Vue {
         SETTINGS_KEY,
         JSON.stringify({
           enabled: this.enabled,
+          hideAll: this.hideAll,
           side: this.side,
           leverage: this.leverage,
           margin: this.margin,
@@ -871,6 +884,13 @@ export default class ChartPosition extends Vue {
     } catch (error) {
       // storage unavailable : not persisted
     }
+  }
+
+  onHideAllChange(event: Event) {
+    this.hideAll = (event.target as HTMLInputElement).checked
+    this.armed = null
+    this.draft = null
+    this.saveSettings()
   }
 
   toggleEnabled() {
@@ -1218,6 +1238,7 @@ export default class ChartPosition extends Vue {
 
     if (
       !this.enabled ||
+      this.hideAll ||
       this.disabled ||
       this.draft ||
       !cursor.inside ||
@@ -1325,7 +1346,7 @@ export default class ChartPosition extends Vue {
       text: this.mouseMode
         ? 'Double-clic : menu (TP / SL / nouvel ordre)'
         : this.position && this.position.simTaken
-        ? 'Double-clic : nouvel ordre ici · 3 clics : clôturer au marché'
+        ? 'Double-clic : nouvel ordre ici · 3 clics : clôturer la position la plus perdante'
         : 'Double-clic : déplacer l’entrée ici',
       cls: '-hint'
     })
@@ -2574,7 +2595,13 @@ export default class ChartPosition extends Vue {
    * triple click = close the active position at market
    */
   onClickCount(event: MouseEvent) {
-    if (!this.enabled || this.disabled || event.button !== 0 || this.isOverUi(event)) {
+    if (
+      !this.enabled ||
+      this.hideAll ||
+      this.disabled ||
+      event.button !== 0 ||
+      this.isOverUi(event)
+    ) {
       return
     }
 
@@ -2594,8 +2621,43 @@ export default class ChartPosition extends Vue {
       window.clearTimeout(this.placeTimer)
       this.placeTimer = 0
       event.preventDefault()
-      this.closeAtMarket()
+      this.closeWorst()
     }
+  }
+
+  /**
+   * triple click : closes at market the TAKEN position that loses the most at the
+   * current price (positions still waiting for their entry have no loss yet)
+   */
+  closeWorst() {
+    const chart = this.getChart()
+    const price = chart ? +chart.getPrice() || 0 : 0
+    let worst: Position | null = null
+    let worstPnl = 0
+
+    if (price) {
+      for (const item of this.positions) {
+        const taken = item.status === 'open' || (item.status !== 'pending' && !!item.simTaken)
+
+        if (!taken) {
+          continue
+        }
+
+        const pnl = evaluate(this.setupOf(item), price).pnl
+
+        if (pnl < worstPnl) {
+          worst = item
+          worstPnl = pnl
+        }
+      }
+    }
+
+    if (!worst) {
+      this.showNotice('Aucune position perdante à clôturer')
+      return
+    }
+
+    this.closeAtMarket(worst)
   }
 
   doPlace(cursor: Cursor) {
@@ -2616,6 +2678,7 @@ export default class ChartPosition extends Vue {
   onMouseDown(event: MouseEvent) {
     if (
       !this.enabled ||
+      this.hideAll ||
       this.disabled ||
       this.isOverUi(event) ||
       (event.button !== 1 && event.button !== 3 && event.button !== 4)
@@ -2715,6 +2778,7 @@ export default class ChartPosition extends Vue {
 
     if (
       !this.enabled ||
+      this.hideAll ||
       this.disabled ||
       !this.cursor.inside ||
       event.ctrlKey ||
@@ -3004,5 +3068,14 @@ export default class ChartPosition extends Vue {
       font-size: 11px;
     }
   }
+}
+</style>
+
+<!-- not scoped : the bar lives inside the pane, whose hover state decides when it shows -->
+<style lang="scss">
+// like the indicator names : nothing is shown while the pointer is away from the pane
+// (the bar stays while one of its fields has the keyboard focus)
+.pane-chart:not(:hover) .chart-position__bar:not(:focus-within) {
+  display: none !important;
 }
 </style>

@@ -52,6 +52,59 @@
             %
           </label>
         </template>
+
+        <button
+          type="button"
+          class="chart-ext__btn -fit"
+          :class="fitLocked && '-on'"
+          title="Ajuste les bougies : largeur = durée (ou nombre de bougies) affichée, hauteur = écart haut-bas en % du prix, centré sur le dernier prix"
+          @click="applyFit"
+        >
+          Ajuster
+        </button>
+        <label
+          class="chart-ext__pct"
+          title="Largeur : durée (ou nombre de bougies) visible à l’écran"
+        >
+          <input
+            type="number"
+            min="1"
+            step="1"
+            :value="fitValue"
+            @change="onFitValueChange"
+            @keydown.stop
+          />
+          <select :value="fitUnit" @change="onFitUnitChange" @keydown.stop>
+            <option value="bars">bougies</option>
+            <option value="min">min</option>
+            <option value="h">h</option>
+            <option value="d">j</option>
+          </select>
+        </label>
+        <label
+          class="chart-ext__pct"
+          title="Hauteur : écart total haut-bas visible, en % du prix"
+        >
+          ↕
+          <input
+            type="number"
+            min="0.1"
+            step="0.1"
+            :value="fitHeight"
+            @change="onFitHeightChange"
+            @keydown.stop
+          />
+          %
+        </label>
+        <button
+          v-if="fitLocked"
+          type="button"
+          class="chart-ext__btn -fit"
+          title="Revenir à l’échelle de prix automatique"
+          @click="releaseFit"
+        >
+          Libre
+        </button>
       </div>
     </div>
   </div>
@@ -99,6 +152,13 @@ export default class ChartExtremes extends Vue {
   /** optional dotted levels : high - pct % and low + pct % */
   showPct = false
   pct = 3
+  /** « Ajuster » : visible width (duration or number of candles) and height (% of price) */
+  fitValue = 2
+  fitUnit: 'bars' | 'min' | 'h' | 'd' = 'h'
+  fitHeight = 3
+  /** the price scale follows fitHeight (until « Libre ») */
+  fitLocked = false
+  private fitApi: any = null
   marks: Mark[] = []
   root: Frame = { left: 0, top: 0, width: 0, height: 0 }
   plot: Frame = { left: 0, top: 0, width: 0, height: 0 }
@@ -113,6 +173,9 @@ export default class ChartExtremes extends Vue {
       this.enabled = !!saved && saved.enabled === true
       this.showPct = !!saved && saved.showPct === true
       this.pct = saved && +saved.pct > 0 ? +saved.pct : 3
+      this.fitValue = saved && +saved.fitValue > 0 ? +saved.fitValue : 2
+      this.fitUnit = saved && ['bars', 'min', 'h', 'd'].indexOf(saved.fitUnit) !== -1 ? saved.fitUnit : 'h'
+      this.fitHeight = saved && +saved.fitHeight > 0 ? +saved.fitHeight : 3
     } catch (error) {
       // storage unavailable : default
     }
@@ -122,7 +185,14 @@ export default class ChartExtremes extends Vue {
     try {
       localStorage.setItem(
         SETTINGS_KEY,
-        JSON.stringify({ enabled: this.enabled, showPct: this.showPct, pct: this.pct })
+        JSON.stringify({
+          enabled: this.enabled,
+          showPct: this.showPct,
+          pct: this.pct,
+          fitValue: this.fitValue,
+          fitUnit: this.fitUnit,
+          fitHeight: this.fitHeight
+        })
       )
     } catch (error) {
       // storage unavailable : not persisted
@@ -144,6 +214,123 @@ export default class ChartExtremes extends Vue {
 
   beforeDestroy() {
     cancelAnimationFrame(this.raf)
+    this.releaseFit()
+  }
+
+  onFitValueChange(event: Event) {
+    const input = event.target as HTMLInputElement
+    const value = +input.value
+
+    this.fitValue = isFinite(value) && value > 0 ? value : this.fitValue
+    input.value = String(this.fitValue)
+    this.save()
+  }
+
+  onFitUnitChange(event: Event) {
+    this.fitUnit = (event.target as HTMLSelectElement).value as any
+    this.save()
+  }
+
+  onFitHeightChange(event: Event) {
+    const input = event.target as HTMLInputElement
+    const value = +input.value
+
+    this.fitHeight = isFinite(value) && value > 0 ? value : this.fitHeight
+    input.value = String(this.fitHeight)
+    this.save()
+
+    if (this.fitLocked) {
+      this.applyFit()
+    }
+  }
+
+  /** number of candles that must fit in the width */
+  get fitBars(): number {
+    const chart = this.getChart()
+    const timeframe = chart && +chart.timeframe > 0 ? +chart.timeframe : 60
+    const seconds =
+      this.fitUnit === 'min'
+        ? this.fitValue * 60
+        : this.fitUnit === 'h'
+        ? this.fitValue * 3600
+        : this.fitUnit === 'd'
+        ? this.fitValue * 86400
+        : 0
+
+    return this.fitUnit === 'bars' ? this.fitValue : seconds / timeframe
+  }
+
+  /**
+   * Width : bar spacing so that the requested duration fills the plot.
+   * Height : the main series gets a fixed price range around the last price
+   * (fitHeight % of price in total), which the scale follows as the price moves.
+   */
+  applyFit() {
+    const chart = this.getChart()
+    const canvas = chart && chart.getChartCanvas()
+    const api = chart && chart.getPriceApi()
+
+    if (!chart || !chart.chartInstance || !canvas || !api) {
+      return
+    }
+
+    const rightOffset = 5
+    const width = canvas.getBoundingClientRect().width
+    const spacing = Math.min(100, Math.max(0.2, width / (Math.max(1, this.fitBars) + rightOffset)))
+    const timeScale = chart.chartInstance.timeScale()
+
+    timeScale.applyOptions({ barSpacing: spacing, rightOffset })
+    timeScale.scrollToPosition(rightOffset, false)
+
+    this.fitLocked = true
+    this.fitApi = null
+    this.bindFit(api)
+  }
+
+  /** the provider is read by the price scale each time it computes its range */
+  fitProvider = () => {
+    const chart = this.getChart()
+    const last = chart ? +chart.getPrice() || 0 : 0
+
+    if (!this.fitLocked || !last || !(this.fitHeight > 0)) {
+      return null
+    }
+
+    const half = (last * this.fitHeight) / 200
+
+    return { priceRange: { minValue: last - half, maxValue: last + half } }
+  }
+
+  bindFit(api: any) {
+    api.applyOptions({ autoscaleInfoProvider: this.fitProvider })
+    this.fitApi = api
+
+    if (api.priceScale) {
+      api.priceScale().applyOptions({ autoScale: true })
+    }
+  }
+
+  releaseFit() {
+    const wasLocked = this.fitLocked
+
+    this.fitLocked = false
+
+    const chart = this.getChart()
+    const api = this.fitApi || (chart && chart.getPriceApi())
+
+    this.fitApi = null
+
+    if (wasLocked && api) {
+      try {
+        api.applyOptions({ autoscaleInfoProvider: undefined })
+
+        if (api.priceScale) {
+          api.priceScale().applyOptions({ autoScale: true })
+        }
+      } catch (error) {
+        // series already destroyed
+      }
+    }
   }
 
   toggle() {
@@ -190,6 +377,14 @@ export default class ChartExtremes extends Vue {
 
     if (!chart || !chart.chartInstance || !chart.chartElement) {
       return this.setFrame([], this.root, this.plot)
+    }
+
+    if (this.fitLocked) {
+      const current = chart.getPriceApi()
+
+      if (current && current !== this.fitApi) {
+        this.bindFit(current)
+      }
     }
 
     const container = chart.chartElement
@@ -414,6 +609,16 @@ export default class ChartExtremes extends Vue {
     background: rgba(17, 20, 30, 0.88);
     color: #d8dce6;
 
+    select {
+      height: 20px;
+      padding: 0 2px;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      border-radius: 3px;
+      background: rgba(255, 255, 255, 0.06);
+      color: inherit;
+      font: inherit;
+    }
+
     input[type='number'] {
       width: 44px;
       height: 20px;
@@ -455,11 +660,15 @@ export default class ChartExtremes extends Vue {
     left: 78px;
     bottom: 6px;
     display: flex;
+    flex-wrap: wrap;
+    max-width: calc(100% - 90px);
+    row-gap: 3px;
     align-items: center;
     pointer-events: auto;
   }
 
   &__btn {
+    margin-left: 4px;
     padding: 2px 8px;
     border: 1px solid rgba(255, 255, 255, 0.18);
     border-radius: 3px;

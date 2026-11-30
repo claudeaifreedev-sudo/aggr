@@ -9,11 +9,15 @@
           :style="{
             top: band.top + 'px',
             height: band.height + 'px',
+            left: band.left + '%',
+            width: band.width + '%',
             background: band.fill,
             borderColor: band.border
           }"
           :title="band.title"
-        ></div>
+        >
+          <span v-if="band.label" class="chart-sr__tag">{{ band.label }}</span>
+        </div>
       </template>
 
       <div class="chart-sr__controls" @mousedown.stop @dblclick.stop>
@@ -96,15 +100,33 @@
               @keydown.stop
             />
           </label>
-          <label title="Calcule les SR sur des bougies de cette durée (regroupées depuis le graphique)">
-            Temps
-            <select :value="settings.timeframe" @change="onTimeframe" @keydown.stop>
-              <option v-for="tf in TIMEFRAMES" :key="tf.value" :value="tf.value">
-                {{ tf.label }}
-              </option>
-            </select>
+          <div
+            class="chart-sr__tfs"
+            title="Temps des bougies utilisées pour calculer les SR (plusieurs possibles, affichés ensemble)"
+          >
+            <button
+              v-for="tf in TIMEFRAMES"
+              :key="tf.value"
+              type="button"
+              class="chart-sr__chip"
+              :class="isTfOn(tf.value) && '-on'"
+              @click="toggleTf(tf.value)"
+            >
+              {{ tf.short }}
+            </button>
+          </div>
+          <label
+            v-if="settings.timeframes.length > 1"
+            title="Une colonne par temps, côte à côte, au lieu de tout superposer"
+          >
+            Côte à côte
+            <input
+              type="checkbox"
+              :checked="settings.spread"
+              @change="onSpread"
+            />
           </label>
-          <div v-if="info" class="chart-sr__info">{{ info }}</div>
+          <div v-for="(line, i) in infos" :key="i" class="chart-sr__info">{{ line }}</div>
           <label>
             Source
             <select :value="settings.source" @change="onSource" @keydown.stop>
@@ -135,18 +157,26 @@ const SETTINGS_KEY = 'aggr-sr-channels'
 
 /** timeframes offered for the channels (0 = the chart's own timeframe) */
 const TIMEFRAMES = [
-  { value: 0, label: 'Graphique' },
-  { value: 60, label: '1 min' },
-  { value: 180, label: '3 min' },
-  { value: 300, label: '5 min' },
-  { value: 600, label: '10 min' },
-  { value: 900, label: '15 min' },
-  { value: 1800, label: '30 min' },
-  { value: 3600, label: '1 h' },
-  { value: 7200, label: '2 h' },
-  { value: 14400, label: '4 h' },
-  { value: 86400, label: '1 jour' }
+  { value: 0, label: 'Graphique', short: 'Graph.' },
+  { value: 60, label: '1 min', short: '1m' },
+  { value: 120, label: '2 min', short: '2m' },
+  { value: 180, label: '3 min', short: '3m' },
+  { value: 300, label: '5 min', short: '5m' },
+  { value: 600, label: '10 min', short: '10m' },
+  { value: 900, label: '15 min', short: '15m' },
+  { value: 1800, label: '30 min', short: '30m' },
+  { value: 3600, label: '1 h', short: '1h' },
+  { value: 7200, label: '2 h', short: '2h' },
+  { value: 14400, label: '4 h', short: '4h' },
+  { value: 21600, label: '6 h', short: '6h' },
+  { value: 43200, label: '12 h', short: '12h' },
+  { value: 86400, label: '1 jour', short: '1j' }
 ]
+
+function tfLabel(value: number) {
+  const tf = TIMEFRAMES.find(t => t.value === value)
+  return tf ? tf.short : value + 's'
+}
 
 /** channels are recomputed at most every N ms (or when a new bar appears) */
 const RECOMPUTE_EVERY = 2000
@@ -165,6 +195,9 @@ interface Frame {
 }
 
 interface Band {
+  left: number
+  width: number
+  label: string
   top: number
   height: number
   fill: string
@@ -182,13 +215,14 @@ export default class ChartSrChannels extends Vue {
 
   enabled = false
   showSettings = false
-  settings: SrSettings & { timeframe: number } = {
+  settings: SrSettings & { timeframes: number[]; spread: boolean } = {
     ...DEFAULT_SR_SETTINGS,
-    timeframe: 0
+    timeframes: [0],
+    spread: false
   }
   TIMEFRAMES = TIMEFRAMES
-  /** message under the settings (candle count, missing history ...) */
-  info = ''
+  /** messages under the settings (candle count, missing history ...) */
+  infos: string[] = []
 
   bands: Band[] = []
   root: Frame = { left: 0, top: 0, width: 0, height: 0 }
@@ -196,7 +230,7 @@ export default class ChartSrChannels extends Vue {
 
   private raf = 0
   private signature = ''
-  private channels: SrChannel[] = []
+  private groups: { tf: number; channels: SrChannel[] }[] = []
   private computedAt = 0
   private computedKey = ''
 
@@ -222,10 +256,18 @@ export default class ChartSrChannels extends Vue {
 
       if (saved) {
         this.enabled = saved.enabled === true
+        const timeframes =
+          saved.settings && Array.isArray(saved.settings.timeframes)
+            ? saved.settings.timeframes.filter((n: any) => +n >= 0).map(Number)
+            : saved.settings && typeof saved.settings.timeframe === 'number'
+            ? [saved.settings.timeframe]
+            : [0]
+
         this.settings = {
           ...DEFAULT_SR_SETTINGS,
-          timeframe: 0,
-          ...saved.settings
+          spread: false,
+          ...saved.settings,
+          timeframes: timeframes.length ? timeframes : [0]
         }
       }
     } catch (error) {
@@ -264,12 +306,34 @@ export default class ChartSrChannels extends Vue {
     this.save()
   }
 
-  onTimeframe(event: Event) {
+  isTfOn(value: number) {
+    return this.settings.timeframes.indexOf(value) !== -1
+  }
+
+  toggleTf(value: number) {
+    let list = this.settings.timeframes.slice()
+    const index = list.indexOf(value)
+
+    if (index === -1) {
+      list.push(value)
+    } else if (list.length > 1) {
+      list.splice(index, 1)
+    }
+
+    // keep the order of the list above (small -> big)
+    const order = TIMEFRAMES.map(t => t.value)
+    list = list.sort((a, b) => order.indexOf(a) - order.indexOf(b))
+
+    this.settings = { ...this.settings, timeframes: list }
+    this.computedKey = ''
+    this.save()
+  }
+
+  onSpread(event: Event) {
     this.settings = {
       ...this.settings,
-      timeframe: +(event.target as HTMLSelectElement).value || 0
+      spread: (event.target as HTMLInputElement).checked
     }
-    this.computedKey = ''
     this.save()
   }
 
@@ -369,56 +433,84 @@ export default class ChartSrChannels extends Vue {
 
       try {
         const chartTimeframe = +(chart as any).timeframe || 0
-        const wanted = this.settings.timeframe
+        const base = getDisplayedCandles(chart, 1000)
+        const groups: { tf: number; channels: SrChannel[] }[] = []
+        const infos: string[] = []
 
-        if (wanted && chartTimeframe && wanted < chartTimeframe) {
-          // can't build 1 min candles out of 5 min candles
-          this.channels = []
-          this.info = `Le graphique (${chartTimeframe}s) est plus grand que ${wanted}s : choisissez un temps ≥ au graphique`
-        } else {
-          const candles = groupCandles(getDisplayedCandles(chart, 1000), wanted)
+        for (const wanted of this.settings.timeframes) {
+          const name = tfLabel(wanted)
 
-          this.channels = computeSrChannels(candles, this.settings)
-          this.info = candles.length
-            ? `${candles.length} bougies` +
-              (candles.length < this.settings.prd * 2 + 2 + 30
-                ? ' (peu : reculez dans le temps pour charger plus d’historique)'
-                : '')
-            : ''
+          if (wanted && chartTimeframe && wanted < chartTimeframe) {
+            // can't build 1 min candles out of 5 min candles
+            infos.push(`${name} : plus petit que le graphique (${chartTimeframe}s)`)
+            continue
+          }
+
+          const candles = groupCandles(base, wanted)
+          // not enough history for the pivot length : shrink it (min 3)
+          const maxPrd = Math.floor((candles.length - 2) / 2)
+          const prd = Math.max(3, Math.min(this.settings.prd, maxPrd))
+          const channels = computeSrChannels(candles, { ...this.settings, prd })
+
+          groups.push({ tf: wanted, channels })
+
+          let line = `${name} : ${candles.length} bougies, ${channels.length} canal(aux)`
+
+          if (prd < this.settings.prd) {
+            line += ` — pivot réduit à ${prd} (historique chargé trop court)`
+          }
+          if (!channels.length) {
+            line += candles.length < 10
+              ? ' — trop peu de bougies : reculez dans le temps pour charger l’historique'
+              : ' — aucun canal (essayez Force min ou Largeur max plus grands)'
+          }
+          infos.push(line)
         }
+
+        this.groups = groups
+        this.infos = infos
       } catch (error) {
         console.error('[chart-sr] computation failed', error)
-        this.channels = []
+        this.groups = []
       }
     }
 
     const close = +chart.getPrice() || 0
     const bands: Band[] = []
 
-    for (const channel of this.channels) {
-      const yHigh = api.priceToCoordinate(channel.high) as number | null
-      const yLow = api.priceToCoordinate(channel.low) as number | null
+    const spread = this.settings.spread && this.groups.length > 1
+    const columns = this.groups.length || 1
 
-      if (
-        yHigh === null ||
-        yLow === null ||
-        typeof yHigh === 'undefined' ||
-        typeof yLow === 'undefined'
-      ) {
-        continue
+    this.groups.forEach((group, column) => {
+      for (const channel of group.channels) {
+        const yHigh = api.priceToCoordinate(channel.high) as number | null
+        const yLow = api.priceToCoordinate(channel.low) as number | null
+
+        if (
+          yHigh === null ||
+          yLow === null ||
+          typeof yHigh === 'undefined' ||
+          typeof yLow === 'undefined'
+        ) {
+          continue
+        }
+
+        const top = Math.min(yHigh, yLow)
+        const colors = FILLS[channelKind(channel, close)]
+        const label = tfLabel(group.tf)
+
+        bands.push({
+          left: spread ? (column * 100) / columns : 0,
+          width: spread ? 100 / columns : 100,
+          label: spread || this.groups.length > 1 ? label : '',
+          top: Math.round(top * 2) / 2,
+          height: Math.max(1, Math.round(Math.abs(yLow - yHigh) * 2) / 2),
+          fill: colors[0],
+          border: colors[1],
+          title: `${label} · ${channel.low} – ${channel.high} (force ${channel.strength})`
+        })
       }
-
-      const top = Math.min(yHigh, yLow)
-      const colors = FILLS[channelKind(channel, close)]
-
-      bands.push({
-        top: Math.round(top * 2) / 2,
-        height: Math.max(1, Math.round(Math.abs(yLow - yHigh) * 2) / 2),
-        fill: colors[0],
-        border: colors[1],
-        title: `${channel.low} – ${channel.high} (force ${channel.strength})`
-      })
-    }
+    })
 
     this.setFrame(bands, root, plot)
   }
@@ -429,7 +521,7 @@ export default class ChartSrChannels extends Vue {
       '|' +
       [plot.left, plot.top, plot.width, plot.height].join(',') +
       '|' +
-      bands.map(b => `${b.top}:${b.height}:${b.fill}`).join('#')
+      bands.map(b => `${b.top}:${b.height}:${b.fill}:${b.left}:${b.width}:${b.label}`).join('#')
 
     if (signature === this.signature) {
       return
@@ -491,8 +583,41 @@ export default class ChartSrChannels extends Vue {
     }
   }
 
+  &__tag {
+    position: absolute;
+    right: 2px;
+    top: 0;
+    font-size: 9px;
+    line-height: 1;
+    opacity: 0.8;
+    color: #d8dce6;
+  }
+
+  &__tfs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px;
+    max-width: 190px;
+  }
+
+  &__chip {
+    padding: 1px 5px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 3px;
+    background: transparent;
+    color: #d8dce6;
+    font: inherit;
+    font-size: 11px;
+    cursor: pointer;
+
+    &.-on {
+      border-color: #4aa3ff;
+      background: rgba(74, 163, 255, 0.25);
+    }
+  }
+
   &__info {
-    max-width: 170px;
+    max-width: 190px;
     opacity: 0.7;
     font-size: 11px;
   }
@@ -513,7 +638,12 @@ export default class ChartSrChannels extends Vue {
       gap: 8px;
     }
 
-    input,
+    input[type='checkbox'] {
+      width: auto;
+      height: auto;
+    }
+
+    input:not([type='checkbox']),
     select {
       width: 64px;
       height: 22px;

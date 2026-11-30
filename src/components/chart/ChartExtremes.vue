@@ -27,6 +27,19 @@
         </template>
       </template>
 
+      <div
+        v-if="rsi.visible"
+        class="chart-ext__rsi"
+        :class="rsi.dragging && '-drag'"
+        :style="{ top: rsi.y + 'px' }"
+        title="Glisser vers le haut / le bas pour ajuster la hauteur du RSI"
+        @pointerdown.stop.prevent="onRsiDown"
+        @mousedown.stop
+        @dblclick.stop
+      >
+        <span class="chart-ext__rsi-grip">RSI ⇕</span>
+      </div>
+
       <div class="chart-ext__controls" @mousedown.stop @dblclick.stop>
         <button
           type="button"
@@ -114,10 +127,13 @@
 import { Component, Prop, Vue } from 'vue-property-decorator'
 
 import Chart from './chart'
+import store from '@/store'
 import { formatMarketPrice } from '@/services/productsService'
 import { getDisplayedCandles } from './srchannels/chartCandles'
 
 const SETTINGS_KEY = 'aggr-extremes'
+/** price scale shared by the RSI / MACD indicators (see rsi.json) */
+const RSI_SCALE = 'rsimacd'
 const COLORS = { high: '#00e676', low: '#2979ff' }
 /** length of the little line, in px */
 const TICK_WIDTH = 22
@@ -158,7 +174,11 @@ export default class ChartExtremes extends Vue {
   fitHeight = 3
   /** the price scale follows fitHeight (until « Libre ») */
   fitLocked = false
-  private fitApi: any = null
+  /** every series the fixed range was bound to (price + averages ... on the same scale) */
+  private fitApis: any[] = []
+  /** drag handle that sets the height of the RSI zone */
+  rsi = { visible: false, y: 0, dragging: false }
+  private rsiTop = 0
   marks: Mark[] = []
   root: Frame = { left: 0, top: 0, width: 0, height: 0 }
   plot: Frame = { left: 0, top: 0, width: 0, height: 0 }
@@ -260,10 +280,66 @@ export default class ChartExtremes extends Vue {
     return this.fitUnit === 'bars' ? this.fitValue : seconds / timeframe
   }
 
+  /** scale margins (fractions of the pane height) of a price scale, as aggr stores them */
+  private marginsOf(scaleId: string) {
+    const state = (store.state as any)[this.paneId]
+    const m =
+      state && state.priceScales && state.priceScales[scaleId]
+        ? state.priceScales[scaleId].scaleMargins
+        : null
+
+    return {
+      top: m && +m.top >= 0 ? +m.top : 0.1,
+      bottom: m && +m.bottom >= 0 ? +m.bottom : 0.2
+    }
+  }
+
   /**
-   * Width : bar spacing so that the requested duration fills the plot.
-   * Height : the main series gets a fixed price range around the last price
-   * (fitHeight % of price in total), which the scale follows as the price moves.
+   * every series drawn on the same price scale as the candles. They all take part in the
+   * auto-scale (a 900-period average or a far line would widen the range), so the fixed
+   * range has to be given to ALL of them, not only to the candles.
+   */
+  private seriesOnMainScale(chart: Chart): any[] {
+    const main = chart.getPriceApi()
+
+    if (!main) {
+      return []
+    }
+
+    let scaleId: string
+    try {
+      scaleId = main.options().priceScaleId
+    } catch (error) {
+      return [main]
+    }
+
+    const list = [main]
+
+    for (const indicator of (chart as any).loadedIndicators || []) {
+      if (!indicator || (indicator.options && indicator.options.visible === false)) {
+        continue
+      }
+
+      for (const api of indicator.apis || []) {
+        try {
+          if (api && api !== main && api.options && api.options().priceScaleId === scaleId) {
+            list.push(api)
+          }
+        } catch (error) {
+          // series already destroyed
+        }
+      }
+    }
+
+    return list
+  }
+
+  /**
+   * Width : the visible logical range is set directly (width = requested duration, whatever the
+   * minimum bar spacing or the way aggr stored the previous zoom).
+   * Height : the candles AND everything on their price scale get a fixed price range around the
+   * last price (fitHeight % of price for the whole pane, margins included), followed as the price moves.
+   * The price scales go back to auto first, which is aggr's own « lock » when a scale was dragged by hand.
    */
   applyFit() {
     const chart = this.getChart()
@@ -274,17 +350,40 @@ export default class ChartExtremes extends Vue {
       return
     }
 
+    // 1. unlock : every scale back to automatic (a scale dragged by hand stays fixed otherwise)
+    try {
+      chart.resetPriceScales()
+    } catch (error) {
+      // scale not created yet
+    }
+
+    // 2. width
     const rightOffset = 5
     const width = canvas.getBoundingClientRect().width
-    const spacing = Math.min(100, Math.max(0.2, width / (Math.max(1, this.fitBars) + rightOffset)))
+    const bars = Math.max(1, this.fitBars)
+    const spacing = Math.min(100, Math.max(0.05, width / (bars + rightOffset)))
     const timeScale = chart.chartInstance.timeScale()
 
-    timeScale.applyOptions({ barSpacing: spacing, rightOffset })
+    timeScale.applyOptions({
+      barSpacing: spacing,
+      rightOffset,
+      minBarSpacing: Math.min(spacing, 0.5)
+    } as any)
     timeScale.scrollToPosition(rightOffset, false)
 
+    const range = timeScale.getVisibleLogicalRange()
+
+    if (range) {
+      timeScale.setVisibleLogicalRange({
+        from: range.to - (bars + rightOffset),
+        to: range.to
+      })
+    }
+
+    // 3. height
+    this.releaseSeries()
     this.fitLocked = true
-    this.fitApi = null
-    this.bindFit(api)
+    this.bindFit(chart)
   }
 
   /** the provider is read by the price scale each time it computes its range */
@@ -296,41 +395,214 @@ export default class ChartExtremes extends Vue {
       return null
     }
 
-    const half = (last * this.fitHeight) / 200
+    let scaleId = 'right'
+    try {
+      scaleId = chart.getPriceApi().options().priceScaleId || 'right'
+    } catch (error) {
+      // default scale
+    }
 
-    return { priceRange: { minValue: last - half, maxValue: last + half } }
+    const margins = this.marginsOf(scaleId)
+    // the whole pane shows `total`; the range handed to the scale is the part between the margins
+    const total = (last * this.fitHeight) / 100
+
+    return {
+      priceRange: {
+        minValue: last - total / 2 + margins.bottom * total,
+        maxValue: last + total / 2 - margins.top * total
+      }
+    }
   }
 
-  bindFit(api: any) {
-    api.applyOptions({ autoscaleInfoProvider: this.fitProvider })
-    this.fitApi = api
+  bindFit(chart: Chart) {
+    for (const api of this.seriesOnMainScale(chart)) {
+      if (this.fitApis.indexOf(api) !== -1) {
+        continue
+      }
 
-    if (api.priceScale) {
-      api.priceScale().applyOptions({ autoScale: true })
+      try {
+        api.applyOptions({ autoscaleInfoProvider: this.fitProvider })
+        this.fitApis.push(api)
+      } catch (error) {
+        // series already destroyed
+      }
     }
+
+    this.keepAutoScale(chart)
+  }
+
+  /** a price scale dragged by hand switches itself off auto : while fitted it is put back */
+  private keepAutoScale(chart: Chart) {
+    const api = chart.getPriceApi()
+
+    try {
+      const scale = api && api.priceScale && api.priceScale()
+
+      if (scale && scale.options().autoScale === false) {
+        scale.applyOptions({ autoScale: true })
+      }
+    } catch (error) {
+      // scale not available
+    }
+  }
+
+  private releaseSeries() {
+    for (const api of this.fitApis) {
+      try {
+        api.applyOptions({ autoscaleInfoProvider: undefined })
+      } catch (error) {
+        // series already destroyed
+      }
+    }
+
+    this.fitApis = []
   }
 
   releaseFit() {
     const wasLocked = this.fitLocked
 
     this.fitLocked = false
+    this.releaseSeries()
+
+    if (!wasLocked) {
+      return
+    }
 
     const chart = this.getChart()
-    const api = this.fitApi || (chart && chart.getPriceApi())
+    const api = chart && chart.getPriceApi()
 
-    this.fitApi = null
+    try {
+      if (api && api.priceScale) {
+        api.priceScale().applyOptions({ autoScale: true })
+      }
+    } catch (error) {
+      // series already destroyed
+    }
+  }
 
-    if (wasLocked && api) {
+  // ---------------------------------------------------------------------
+  // RSI height : drag the handle sitting on the top edge of the RSI zone
+  // ---------------------------------------------------------------------
+
+  private rsiIndicators(chart: Chart): any[] {
+    return ((chart as any).loadedIndicators || []).filter(
+      (indicator: any) =>
+        indicator &&
+        indicator.options &&
+        indicator.options.priceScaleId === RSI_SCALE &&
+        indicator.options.visible !== false
+    )
+  }
+
+  private updateRsiHandle(chart: Chart, plot: Frame) {
+    if (this.rsi.dragging) {
+      return
+    }
+
+    if (!this.rsiIndicators(chart).length) {
+      if (this.rsi.visible) {
+        this.rsi.visible = false
+      }
+
+      return
+    }
+
+    const y = Math.round(plot.height * this.marginsOf(RSI_SCALE).top)
+
+    if (!this.rsi.visible || this.rsi.y !== y) {
+      this.rsi.visible = true
+      this.rsi.y = y
+    }
+  }
+
+  private setRsiTop(top: number, persist: boolean) {
+    const chart = this.getChart()
+
+    if (!chart || !chart.chartInstance) {
+      return
+    }
+
+    const margins = {
+      top: Math.round(top * 1000) / 1000,
+      bottom: this.marginsOf(RSI_SCALE).bottom
+    }
+
+    try {
+      chart.chartInstance.priceScale(RSI_SCALE).applyOptions({ scaleMargins: margins })
+    } catch (error) {
+      // scale not created yet
+    }
+
+    if (!persist) {
+      return
+    }
+
+    // saved like aggr's own « Scale » settings (price scale + the indicators that use it)
+    const state = (store.state as any)[this.paneId]
+
+    if (state && state.priceScales) {
+      store.commit(this.paneId + '/SET_PRICE_SCALE', {
+        id: RSI_SCALE,
+        priceScale: { ...state.priceScales[RSI_SCALE], scaleMargins: margins }
+      })
+    }
+
+    for (const indicator of this.rsiIndicators(chart)) {
+      chart.setIndicatorOption(indicator.id, 'scaleMargins', margins, true)
+      store.dispatch(this.paneId + '/setIndicatorOption', {
+        id: indicator.id,
+        key: 'scaleMargins',
+        value: margins,
+        silent: true
+      })
+    }
+  }
+
+  onRsiDown(event: PointerEvent) {
+    const target = event.currentTarget as HTMLElement
+
+    if (target && target.setPointerCapture) {
       try {
-        api.applyOptions({ autoscaleInfoProvider: undefined })
-
-        if (api.priceScale) {
-          api.priceScale().applyOptions({ autoScale: true })
-        }
+        target.setPointerCapture(event.pointerId)
       } catch (error) {
-        // series already destroyed
+        // pointer already released
       }
     }
+
+    this.rsi.dragging = true
+
+    const move = (e: PointerEvent) => {
+      const chart = this.getChart()
+      const canvas = chart && chart.getChartCanvas()
+
+      if (!canvas) {
+        return
+      }
+
+      const rect = canvas.getBoundingClientRect()
+
+      if (!(rect.height > 0)) {
+        return
+      }
+
+      // the RSI zone keeps at least 10 % of the height, the candles at least 10 %
+      this.rsiTop = Math.min(0.9, Math.max(0.1, (e.clientY - rect.top) / rect.height))
+      this.rsi.y = Math.round(rect.height * this.rsiTop)
+      this.setRsiTop(this.rsiTop, false)
+    }
+
+    const up = (e: PointerEvent) => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      window.removeEventListener('pointercancel', up)
+      move(e)
+      this.rsi.dragging = false
+      this.setRsiTop(this.rsiTop, true)
+    }
+
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+    window.addEventListener('pointercancel', up)
   }
 
   toggle() {
@@ -380,11 +652,8 @@ export default class ChartExtremes extends Vue {
     }
 
     if (this.fitLocked) {
-      const current = chart.getPriceApi()
-
-      if (current && current !== this.fitApi) {
-        this.bindFit(current)
-      }
+      // new series (indicator added, market changed ...) and scales dragged by hand are caught each frame
+      this.bindFit(chart)
     }
 
     const container = chart.chartElement
@@ -409,6 +678,8 @@ export default class ChartExtremes extends Vue {
       width: Math.round(canvasRect.width),
       height: Math.round(canvasRect.height)
     }
+
+    this.updateRsiHandle(chart, plot)
 
     if (!this.enabled) {
       return this.setFrame([], root, plot)
@@ -652,6 +923,38 @@ export default class ChartExtremes extends Vue {
       &.-below {
         top: 2px;
       }
+    }
+  }
+
+  &__rsi {
+    position: absolute;
+    left: 50%;
+    height: 0;
+    transform: translateX(-50%);
+    pointer-events: auto;
+    cursor: ns-resize;
+    touch-action: none;
+
+    &-grip {
+      position: absolute;
+      left: 50%;
+      top: -7px;
+      transform: translateX(-50%);
+      padding: 0 10px;
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      border-radius: 8px;
+      background: rgba(17, 20, 30, 0.88);
+      color: #d8dce6;
+      font-size: 10px;
+      line-height: 14px;
+      white-space: nowrap;
+      opacity: 0.55;
+    }
+
+    &:hover &-grip,
+    &.-drag &-grip {
+      opacity: 1;
+      border-color: #4aa3ff;
     }
   }
 

@@ -21,6 +21,7 @@
       </template>
 
       <div class="chart-sr__controls" @mousedown.stop @dblclick.stop>
+        <div class="chart-sr__bar">
         <button
           type="button"
           class="chart-sr__btn"
@@ -38,6 +39,16 @@
           @click="showSettings = !showSettings"
         >
           ⚙
+        </button>
+        <button
+          v-if="ma.present"
+          type="button"
+          class="chart-sr__btn"
+          :class="ma.active > 0 && '-on'"
+          title="9 Moyennes : choisir les temps proposés en boutons"
+          @click="ma.open = !ma.open"
+        >
+          MA
         </button>
 
         <div v-if="enabled && showSettings" class="chart-sr__settings">
@@ -135,6 +146,63 @@
             </select>
           </label>
         </div>
+
+        <div v-if="ma.present && ma.open" class="chart-sr__settings">
+          <div class="chart-sr__info">9 Moyennes : temps proposés en boutons</div>
+          <div class="chart-sr__tfs">
+            <button
+              v-for="tf in TIMEFRAMES.slice(1)"
+              :key="tf.value"
+              type="button"
+              class="chart-sr__chip"
+              :class="isMaTimeOn(tf.value) && '-on'"
+              @click="toggleMaTime(tf.value)"
+            >
+              {{ tf.btn }}
+            </button>
+          </div>
+        </div>
+        </div>
+
+        <div v-if="enabled && quickTfs.length" class="chart-sr__quick">
+          <span class="chart-sr__quick-label">SR</span>
+          <button
+            v-for="tf in quickTfs"
+            :key="'sr' + tf.value"
+            type="button"
+            class="chart-sr__chip"
+            :class="isShown(tf.value) && '-on'"
+            :title="(isShown(tf.value) ? 'Masquer' : 'Afficher') + ' les canaux ' + tf.label"
+            @click="toggleShown(tf.value)"
+          >
+            {{ tf.btn }}
+          </button>
+        </div>
+
+        <div v-if="ma.present && ma.times.length" class="chart-sr__quick">
+          <span class="chart-sr__quick-label">MA</span>
+          <button
+            type="button"
+            class="chart-sr__chip"
+            :class="ma.active === 0 && '-on'"
+            title="9 Moyennes : longueurs d’origine (temps du graphique)"
+            @click="applyMa(0)"
+          >
+            Graph.
+          </button>
+          <button
+            v-for="time in ma.times"
+            :key="'ma' + time"
+            type="button"
+            class="chart-sr__chip"
+            :class="ma.active === time && '-on'"
+            :title="'9 Moyennes calculées sur ' + tfBtn(time)"
+            @click="applyMa(time)"
+          >
+            {{ tfBtn(time) }}
+          </button>
+          <span v-if="ma.info" class="chart-sr__info -inline">{{ ma.info }}</span>
+        </div>
       </div>
     </div>
   </div>
@@ -144,6 +212,7 @@
 import { Component, Prop, Vue } from 'vue-property-decorator'
 
 import Chart from './chart'
+import store from '@/store'
 import { getDisplayedCandles, groupCandles } from './srchannels/chartCandles'
 import {
   DEFAULT_SR_SETTINGS,
@@ -157,21 +226,42 @@ const SETTINGS_KEY = 'aggr-sr-channels'
 
 /** timeframes offered for the channels (0 = the chart's own timeframe) */
 const TIMEFRAMES = [
-  { value: 0, label: 'Graphique', short: 'Graph.' },
-  { value: 60, label: '1 min', short: '1m' },
-  { value: 120, label: '2 min', short: '2m' },
-  { value: 180, label: '3 min', short: '3m' },
-  { value: 300, label: '5 min', short: '5m' },
-  { value: 600, label: '10 min', short: '10m' },
-  { value: 900, label: '15 min', short: '15m' },
-  { value: 1800, label: '30 min', short: '30m' },
-  { value: 3600, label: '1 h', short: '1h' },
-  { value: 7200, label: '2 h', short: '2h' },
-  { value: 14400, label: '4 h', short: '4h' },
-  { value: 21600, label: '6 h', short: '6h' },
-  { value: 43200, label: '12 h', short: '12h' },
-  { value: 86400, label: '1 jour', short: '1j' }
+  { value: 0, label: 'Graphique', short: 'Graph.', btn: 'Graph.' },
+  { value: 60, label: '1 min', short: '1m', btn: '1min' },
+  { value: 120, label: '2 min', short: '2m', btn: '2min' },
+  { value: 180, label: '3 min', short: '3m', btn: '3min' },
+  { value: 300, label: '5 min', short: '5m', btn: '5min' },
+  { value: 600, label: '10 min', short: '10m', btn: '10min' },
+  { value: 900, label: '15 min', short: '15m', btn: '15min' },
+  { value: 1800, label: '30 min', short: '30m', btn: '30min' },
+  { value: 3600, label: '1 h', short: '1h', btn: '1h' },
+  { value: 7200, label: '2 h', short: '2h', btn: '2h' },
+  { value: 14400, label: '4 h', short: '4h', btn: '4h' },
+  { value: 21600, label: '6 h', short: '6h', btn: '6h' },
+  { value: 43200, label: '12 h', short: '12h', btn: '12h' },
+  { value: 86400, label: '1 jour', short: '1j', btn: '1j' }
 ]
+
+/** quick buttons of the 9 averages : these times are offered (the user checks them in « MA ») */
+const MA_KEY = 'aggr-ma-times'
+const MA_DEFAULT_TIMES = [60, 300, 900, 1800, 3600]
+const MA_NAMES = ['Sma1', 'Sma2', 'Sma3', 'Ema1', 'Ema2', 'Ema3', 'Wma1', 'Wma2', 'Wma3']
+const MA_DEFAULT_LENGTHS: { [name: string]: number } = {
+  Sma1: 8,
+  Sma2: 13,
+  Sma3: 41,
+  Ema1: 200,
+  Ema2: 243,
+  Ema3: 300,
+  Wma1: 500,
+  Wma2: 700,
+  Wma3: 900
+}
+
+function tfBtn(value: number) {
+  const tf = TIMEFRAMES.find(t => t.value === value)
+  return tf ? tf.btn : value + 's'
+}
 
 function tfLabel(value: number) {
   const tf = TIMEFRAMES.find(t => t.value === value)
@@ -215,10 +305,29 @@ export default class ChartSrChannels extends Vue {
 
   enabled = false
   showSettings = false
-  settings: SrSettings & { timeframes: number[]; spread: boolean } = {
+  settings: SrSettings & {
+    timeframes: number[]
+    spread: boolean
+    /** checked times whose channels are hidden (quick buttons) */
+    hidden: number[]
+  } = {
     ...DEFAULT_SR_SETTINGS,
     timeframes: [0],
-    spread: false
+    spread: false,
+    hidden: []
+  }
+  /** the « 9 Moyennes » indicator : quick buttons that rescale its lengths to a time */
+  ma = {
+    present: false,
+    open: false,
+    times: MA_DEFAULT_TIMES.slice(),
+    /** seconds of the time applied to the averages (0 = the chart's own time) */
+    active: 0,
+    /** chart timeframe the current lengths were computed for */
+    appliedChartTf: 0,
+    /** lengths at the chart's own time (what the buttons multiply) */
+    base: {} as { [name: string]: number },
+    info: ''
   }
   TIMEFRAMES = TIMEFRAMES
   /** messages under the settings (candle count, missing history ...) */
@@ -236,6 +345,7 @@ export default class ChartSrChannels extends Vue {
 
   created() {
     this.load()
+    this.loadMa()
   }
 
   mounted() {
@@ -267,7 +377,11 @@ export default class ChartSrChannels extends Vue {
           ...DEFAULT_SR_SETTINGS,
           spread: false,
           ...saved.settings,
-          timeframes: timeframes.length ? timeframes : [0]
+          timeframes: timeframes.length ? timeframes : [0],
+          hidden:
+            saved.settings && Array.isArray(saved.settings.hidden)
+              ? saved.settings.hidden.map(Number)
+              : []
         }
       }
     } catch (error) {
@@ -324,9 +438,224 @@ export default class ChartSrChannels extends Vue {
     const order = TIMEFRAMES.map(t => t.value)
     list = list.sort((a, b) => order.indexOf(a) - order.indexOf(b))
 
-    this.settings = { ...this.settings, timeframes: list }
+    this.settings = {
+      ...this.settings,
+      timeframes: list,
+      hidden: this.settings.hidden.filter(h => list.indexOf(h) !== -1)
+    }
     this.computedKey = ''
     this.save()
+  }
+
+  /** quick buttons : the checked times, in order */
+  get quickTfs() {
+    return TIMEFRAMES.filter(t => this.settings.timeframes.indexOf(t.value) !== -1)
+  }
+
+  isShown(value: number) {
+    return this.settings.hidden.indexOf(value) === -1
+  }
+
+  toggleShown(value: number) {
+    const hidden = this.settings.hidden.slice()
+    const index = hidden.indexOf(value)
+
+    if (index === -1) {
+      hidden.push(value)
+    } else {
+      hidden.splice(index, 1)
+    }
+
+    this.settings = { ...this.settings, hidden }
+    this.save()
+  }
+
+  tfBtn(value: number) {
+    return tfBtn(value)
+  }
+
+  // ---------------------------------------------------------------------
+  // 9 Moyennes : quick buttons
+  // ---------------------------------------------------------------------
+
+  loadMa() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(MA_KEY))
+
+      if (saved) {
+        const order = TIMEFRAMES.map(t => t.value)
+        const times = Array.isArray(saved.times)
+          ? saved.times.map(Number).filter((n: number) => n > 0 && order.indexOf(n) !== -1)
+          : MA_DEFAULT_TIMES
+
+        this.ma.times = times
+        this.ma.active = +saved.active > 0 ? +saved.active : 0
+        this.ma.appliedChartTf = +saved.appliedChartTf > 0 ? +saved.appliedChartTf : 0
+        this.ma.base = saved.base && typeof saved.base === 'object' ? saved.base : {}
+      }
+    } catch (error) {
+      // storage unavailable : defaults
+    }
+  }
+
+  saveMa() {
+    try {
+      localStorage.setItem(
+        MA_KEY,
+        JSON.stringify({
+          times: this.ma.times,
+          active: this.ma.active,
+          appliedChartTf: this.ma.appliedChartTf,
+          base: this.ma.base
+        })
+      )
+    } catch (error) {
+      // storage unavailable : not persisted
+    }
+  }
+
+  isMaTimeOn(value: number) {
+    return this.ma.times.indexOf(value) !== -1
+  }
+
+  toggleMaTime(value: number) {
+    const list = this.ma.times.slice()
+    const index = list.indexOf(value)
+
+    if (index === -1) {
+      list.push(value)
+    } else {
+      list.splice(index, 1)
+    }
+
+    const order = TIMEFRAMES.map(t => t.value)
+
+    this.ma.times = list.sort((a, b) => order.indexOf(a) - order.indexOf(b))
+
+    // the time in use is not offered anymore : back to the chart's own time
+    if (this.ma.active > 0 && this.ma.times.indexOf(this.ma.active) === -1) {
+      this.applyMa(0)
+    }
+
+    this.saveMa()
+  }
+
+  /** every « 9 Moyennes » indicator of this chart (there can be several copies) */
+  private maIndicators(chart: Chart): any[] {
+    const state = (store.state as any)[this.paneId]
+
+    return ((chart as any).loadedIndicators || []).filter((indicator: any) => {
+      const meta = (state && state.indicators && state.indicators[indicator.id]) || {}
+      const text = [
+        indicator.id,
+        indicator.libraryId,
+        meta.name,
+        meta.displayName,
+        indicator.model && indicator.model.name
+      ]
+        .filter(Boolean)
+        .join(' ')
+
+      return /9[\s_-]*moyennes/i.test(text)
+    })
+  }
+
+  private maLength(indicator: any, name: string): number {
+    const key = name + 'Length'
+    const own = indicator.options && +indicator.options[key]
+
+    if (own > 0) {
+      return own
+    }
+
+    const model = indicator.model && indicator.model.options && indicator.model.options[key]
+
+    return model && +model.default > 0 ? +model.default : MA_DEFAULT_LENGTHS[name]
+  }
+
+  private writeMaLengths(chart: Chart, indicators: any[], factor: number) {
+    for (const indicator of indicators) {
+      for (const name of MA_NAMES) {
+        const base = this.ma.base[name] > 0 ? this.ma.base[name] : MA_DEFAULT_LENGTHS[name]
+        const value = factor === 1 ? base : Math.max(1, Math.round(base * factor))
+
+        // silent : stored in the indicator, the adapter is rebuilt once below
+        chart.setIndicatorOption(indicator.id, name + 'Length', value, true)
+        store.dispatch(this.paneId + '/setIndicatorOption', {
+          id: indicator.id,
+          key: name + 'Length',
+          value,
+          silent: true
+        })
+      }
+
+      chart.refreshIndicatorAdapter(indicator, (chart as any).activeRenderer)
+      chart.redrawIndicator(indicator.id)
+    }
+  }
+
+  /**
+   * Shows the 9 averages at a given time : every length is multiplied by (time / chart timeframe),
+   * e.g. an average of 200 on a 1 min chart becomes 1000 for « 5min ». 0 = back to the lengths
+   * set in the indicator. Follows the chart timeframe when it changes.
+   */
+  applyMa(time: number) {
+    const chart = this.getChart()
+
+    if (!chart) {
+      return
+    }
+
+    const indicators = this.maIndicators(chart)
+
+    if (!indicators.length) {
+      this.ma.info = 'Indicateur « 9 Moyennes » introuvable sur ce graphique'
+      return
+    }
+
+    const chartTf = +(chart as any).timeframe || 0
+
+    try {
+      if (time > 0 && (!chartTf || time < chartTf)) {
+        // can't show a smaller time than the chart : lengths go back to normal
+        if (this.ma.active > 0) {
+          this.writeMaLengths(chart, indicators, 1)
+          this.ma.active = 0
+        }
+
+        this.ma.appliedChartTf = chartTf
+        this.ma.info = `${tfBtn(time)} est plus petit que le graphique (${chartTf}s) : longueurs d’origine`
+        this.saveMa()
+        return
+      }
+
+      if (time > 0 && this.ma.active === 0) {
+        // remember the lengths of the indicator (the buttons always multiply these)
+        const base: { [name: string]: number } = {}
+
+        for (const name of MA_NAMES) {
+          base[name] = this.maLength(indicators[0], name)
+        }
+
+        this.ma.base = base
+      }
+
+      const factor = time > 0 ? time / chartTf : 1
+
+      this.writeMaLengths(chart, indicators, factor)
+      this.ma.active = time
+      this.ma.appliedChartTf = chartTf
+      this.ma.info =
+        time > 0
+          ? `×${Math.round(factor * 100) / 100} (${this.ma.base.Sma1} → ${Math.round(
+              this.ma.base.Sma1 * factor
+            )} … ${this.ma.base.Wma3} → ${Math.round(this.ma.base.Wma3 * factor)} bougies)`
+          : ''
+      this.saveMa()
+    } catch (error) {
+      console.error('[chart-sr] 9 moyennes', error)
+      this.ma.info = 'Échec : ' + (error as Error).message
+    }
   }
 
   onSpread(event: Event) {
@@ -393,6 +722,18 @@ export default class ChartSrChannels extends Vue {
 
     if (!canvas || !api) {
       return this.setFrame([], this.root, this.plot)
+    }
+
+    const averages = this.maIndicators(chart).length > 0
+
+    if (averages !== this.ma.present) {
+      this.ma.present = averages
+    }
+
+    const currentTf = +(chart as any).timeframe || 0
+
+    if (averages && this.ma.active > 0 && currentTf && currentTf !== this.ma.appliedChartTf) {
+      this.applyMa(this.ma.active)
     }
 
     const root: Frame = {
@@ -478,10 +819,12 @@ export default class ChartSrChannels extends Vue {
     const close = +chart.getPrice() || 0
     const bands: Band[] = []
 
-    const spread = this.settings.spread && this.groups.length > 1
-    const columns = this.groups.length || 1
+    // quick buttons : the times switched off are computed but not drawn
+    const shown = this.groups.filter(group => this.isShown(group.tf))
+    const spread = this.settings.spread && shown.length > 1
+    const columns = shown.length || 1
 
-    this.groups.forEach((group, column) => {
+    shown.forEach((group, column) => {
       for (const channel of group.channels) {
         const yHigh = api.priceToCoordinate(channel.high) as number | null
         const yLow = api.priceToCoordinate(channel.low) as number | null
@@ -502,7 +845,7 @@ export default class ChartSrChannels extends Vue {
         bands.push({
           left: spread ? (column * 100) / columns : 0,
           width: spread ? 100 / columns : 100,
-          label: spread || this.groups.length > 1 ? label : '',
+          label: spread || shown.length > 1 ? label : '',
           top: Math.round(top * 2) / 2,
           height: Math.max(1, Math.round(Math.abs(yLow - yHigh) * 2) / 2),
           fill: colors[0],
@@ -564,9 +907,35 @@ export default class ChartSrChannels extends Vue {
     left: 6px;
     bottom: 6px;
     display: flex;
+    // the buttons bar stays at the bottom, the quick rows (SR / MA) pile up above it
+    flex-direction: column-reverse;
+    align-items: flex-start;
+    gap: 3px;
+    pointer-events: auto;
+  }
+
+  &__bar {
+    display: flex;
     align-items: flex-end;
     gap: 4px;
-    pointer-events: auto;
+  }
+
+  &__quick {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px;
+    max-width: 420px;
+    padding: 1px 3px;
+    border-radius: 3px;
+    background: rgba(17, 20, 30, 0.7);
+
+    &-label {
+      margin-right: 3px;
+      font-size: 10px;
+      opacity: 0.6;
+      color: #d8dce6;
+    }
   }
 
   &__btn {
@@ -620,6 +989,11 @@ export default class ChartSrChannels extends Vue {
     max-width: 190px;
     opacity: 0.7;
     font-size: 11px;
+
+    &.-inline {
+      margin-left: 4px;
+      max-width: 260px;
+    }
   }
 
   &__settings {
